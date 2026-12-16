@@ -42,7 +42,7 @@ GH_TOKEN=... python3 src/run_harvest.py onboard apply \
 ```
 
 Commit the two generated files. The workflow runs twice an hour (minute offset staggered per
-repository) and on `workflow_dispatch` (with an optional `dry_run` input).
+repository) and on `workflow_dispatch` (with optional `dry_run` and `adopt_existing` inputs).
 
 ### Option B — copy the templates
 

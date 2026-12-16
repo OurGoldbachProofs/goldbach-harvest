@@ -10,6 +10,11 @@ on:
         type: boolean
         required: false
         default: false
+      adopt_existing:
+        description: "Record already-present matching files in the lock file"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -22,3 +27,4 @@ jobs:
     with:
       config_path: harvest.toml
       dry_run: ${{ inputs.dry_run || false }}
+      adopt_existing: ${{ inputs.adopt_existing || false }}
