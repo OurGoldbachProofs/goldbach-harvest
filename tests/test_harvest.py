@@ -397,6 +397,31 @@ class MockHandler(BaseHTTPRequestHandler):
                 "commit": {"author": {"name": "API Author", "email": "api@example.com"}},
             }])
             return
+        if parsed.path == "/orgs/acme/repos":
+            self._send(200, state.get("org_repos", []))
+            return
+        if parsed.path == "/repos/acme/demo/git/trees/main":
+            self._send(200, {"tree": [
+                {"path": "README.md", "type": "blob"},
+                {"path": "harvest.toml", "type": "blob"},
+                {"path": ".github/workflows/harvest.yml", "type": "blob"},
+            ], "truncated": False})
+            return
+        if parsed.path == "/repos/acme/other/git/trees/main":
+            self._send(200, {"tree": [{"path": "README.md", "type": "blob"}], "truncated": False})
+            return
+        if parsed.path == "/repos/acme/newrepo":
+            self._send(200, {"default_branch": "main"})
+            return
+        if parsed.path == "/repos/acme/newrepo/git/ref/heads/main":
+            self._send(200, {"object": {"sha": "abc123"}})
+            return
+        if parsed.path.startswith("/repos/acme/newrepo/contents/"):
+            self._send(404, {"message": "Not Found"})
+            return
+        if parsed.path.startswith("/repos/acme/newrepo/git/ref/heads/"):
+            self._send(404, {"message": "Not Found"})
+            return
         self._send(404, {"message": "not found"})
 
     def do_POST(self):  # noqa: N802
@@ -413,7 +438,21 @@ class MockHandler(BaseHTTPRequestHandler):
             state["issues"].append(body["title"])
             self._send(201, {"html_url": f"https://example.test/issues/{len(state['issues'])}"})
             return
+        if path == "/repos/acme/newrepo/git/refs":
+            self._send(201, {"ref": body.get("ref")})
+            return
+        if path == "/repos/acme/newrepo/pulls":
+            state.setdefault("new_prs", []).append(body)
+            self._send(201, {"html_url": "https://example.test/newpr/1"})
+            return
         self._send(404, {"message": "not found"})
+
+    def do_PUT(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length", "0"))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        path = urlparse(self.path).path
+        self.server_state["requests"].append(("PUT", path, body))
+        self._send(201, {"content": {"path": path}})
 
 
 class NewFeatureTests(unittest.TestCase):
@@ -735,6 +774,54 @@ class OnboardTests(unittest.TestCase):
             with self.assertRaises(HarvestError):
                 onboard.generate(repo, source_prefix=["acme/demo"])
             onboard.generate(repo, source_prefix=["acme/other"], force=True)
+
+
+class OnboardAPITests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.state = {"requests": [], "pulls": [], "issues": []}
+        MockHandler.server_state = self.state
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), MockHandler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+    def test_inventory_and_apply_pr_with_mock_api(self) -> None:
+        self.state["org_repos"] = [
+            {"name": "demo", "default_branch": "main", "private": False, "archived": False},
+            {"name": "other", "default_branch": "main", "private": False, "archived": False},
+        ]
+        env = {
+            "GITHUB_API_URL": self.base,
+            "GITHUB_REPOSITORY": "",
+            "no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1",
+            "GOLDBACH_HARVEST_RETRY_BASE": "0.01",
+        }
+        with mock.patch.dict(os.environ, env):
+            data = onboard.inventory("acme", token="dummy")
+            rows = {row["repo"]: row for row in data["repos"]}
+            self.assertTrue(rows["demo"]["onboarded"])
+            self.assertFalse(rows["other"]["onboarded"])
+            tree_requests = [r for r in self.state["requests"] if "/git/trees/" in r[1]]
+            self.assertEqual(len(tree_requests), 2)
+            url = onboard.apply_pr(
+                "acme/newrepo",
+                source_prefix=["acme/demo"],
+                cron="7,37 * * * *",
+                ref="v0.1.2",
+                token="dummy",
+            )
+        self.assertEqual(url, "https://example.test/newpr/1")
+        puts = [r for r in self.state["requests"] if r[0] == "PUT"]
+        self.assertEqual(len(puts), 2)
+        self.assertIn("harvest.toml", puts[0][1])
+        self.assertIn(".github/workflows/harvest.yml", puts[1][1])
+        pr = self.state["new_prs"][0]
+        self.assertEqual(pr["head"], "harvest/onboard")
+        self.assertEqual(pr["base"], "main")
 
 
 if __name__ == "__main__":

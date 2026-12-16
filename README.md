@@ -266,7 +266,7 @@ batch-manifest records, HTTP retry/backoff, target conflicts, adoption, worktree
 publishing with failure rollback, lock/aggregate generation, shallow-clone commit-author
 fallback, toolchain warnings, PR/issue creation and de-duplication against a mock GitHub
 API server, lock-file validation, gzip index decoding, and onboarding templates. Run
-`python3 -m unittest discover -s tests -v` (17 tests).
+`python3 -m unittest discover -s tests -v` (18 tests).
 
 ## Security notes
 
