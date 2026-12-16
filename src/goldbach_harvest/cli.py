@@ -17,7 +17,7 @@ from .core import (
     HarvestError,
     build_plan,
     load_config,
-    load_lock,
+    load_lock_store,
     load_verified_index,
 )
 from .publish import publish_plan
@@ -32,8 +32,8 @@ def _summary_line(report: dict[str, Any]) -> str:
     return (
         f"ready={counts.get('ready', 0)} needs_shim={counts.get('needs_shim', 0)} "
         f"adopted={counts.get('adopted', 0)} blocked={counts.get('blocked', 0)} "
-        f"refuted={counts.get('refuted', 0)} locked={counts.get('locked', 0)} "
-        f"open={counts.get('open', 0)}"
+        f"refuted={counts.get('refuted', 0)} deferred={counts.get('deferred', 0)} "
+        f"locked={counts.get('locked', 0)} open={counts.get('open', 0)}"
     )
 
 
@@ -50,13 +50,20 @@ def _print_human(report: dict[str, Any]) -> None:
         print(f"  [blocked:{item.get('reason')}] {item.get('id')}: {item.get('detail')}")
     for item in report.get("refuted", []):
         print(f"  [refuted] {item.get('id')} ({item.get('module')})")
+    for item in report.get("deferred", []):
+        print(f"  [deferred:{item.get('reason')}] {item.get('id')}: {item.get('detail')}")
     warnings = report.get("warnings") or []
     for warning in warnings:
         print(f"  [warn] {warning}", file=sys.stderr)
     publish = report.get("publish") or {}
     for key in ("ready", "needs_shim"):
+        urls = (publish.get("pr_urls") or {}).get(key) or []
+        if urls:
+            for index, url in enumerate(urls, start=1):
+                suffix = f" #{index}" if len(urls) > 1 else ""
+                print(f"  PR ({key}{suffix}): {url}")
         url = (publish.get("prs") or {}).get(key)
-        if url:
+        if url and not urls:
             print(f"  PR ({key}): {url}")
         branch = (publish.get("branches") or {}).get(key)
         if branch:
@@ -91,7 +98,13 @@ def _step_summary(report: dict[str, Any]) -> str:
     if report.get("refuted"):
         lines += ["### refuted", ""]
         for item in report["refuted"]:
-            lines.append(f"- `{item.get('id')}` — `{item.get('module')}`")
+            extra = " (previously harvested)" if item.get("previously_harvested") else ""
+            lines.append(f"- `{item.get('id')}` — `{item.get('module')}`{extra}")
+        lines.append("")
+    if report.get("deferred"):
+        lines += ["### deferred", ""]
+        for item in report["deferred"]:
+            lines.append(f"- `{item.get('id')}` — {item.get('reason')}: {item.get('detail')}")
         lines.append("")
     if report.get("warnings"):
         lines += ["### warnings", ""]
@@ -100,9 +113,14 @@ def _step_summary(report: dict[str, Any]) -> str:
         lines.append("")
     publish = report.get("publish") or {}
     for key in ("ready", "needs_shim"):
-        url = (publish.get("prs") or {}).get(key)
-        if url:
-            lines.append(f"- PR ({key}): {url}")
+        urls = (publish.get("pr_urls") or {}).get(key) or []
+        if urls:
+            for index, url in enumerate(urls, start=1):
+                lines.append(f"- PR ({key} #{index}): {url}")
+        else:
+            url = (publish.get("prs") or {}).get(key)
+            if url:
+                lines.append(f"- PR ({key}): {url}")
     for url in publish.get("issues") or []:
         lines.append(f"- Issue: {url}")
     return "\n".join(lines) + "\n"
@@ -153,7 +171,7 @@ def command_run(args: argparse.Namespace) -> int:
         lock_path.relative_to(repo_root)
     except ValueError as exc:
         raise HarvestError(f"lock file escapes the repository: {lock_path}") from exc
-    lock = load_lock(lock_path)
+    lock = load_lock_store(lock_path)
 
     plan = build_plan(
         config,
@@ -288,7 +306,7 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--source-prefix", action="append", required=True, help="source URL or owner/repo (repeatable)")
     gen.add_argument("--target-dir", default="Harvested")
     gen.add_argument("--cron", default="", help="cron schedule (default: staggered from repository path)")
-    gen.add_argument("--ref", default="v0.1.2", help="goldbach-harvest reusable workflow ref")
+    gen.add_argument("--ref", default="v0.2.0", help="goldbach-harvest reusable workflow ref")
     gen.add_argument("--force", action="store_true")
     gen.set_defaults(func=command_onboard)
 
@@ -297,7 +315,7 @@ def build_parser() -> argparse.ArgumentParser:
     app.add_argument("--source-prefix", action="append", required=True)
     app.add_argument("--target-dir", default="Harvested")
     app.add_argument("--cron", default="")
-    app.add_argument("--ref", default="v0.1.2")
+    app.add_argument("--ref", default="v0.2.0")
     app.add_argument("--branch", default="harvest/onboard")
     app.add_argument("--token", default="")
     app.add_argument("--title", default="Add goldbach-harvest workflow")

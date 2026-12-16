@@ -3,7 +3,10 @@
   "$id": "https://github.com/OurGoldbachProofs/goldbach-harvest/schemas/harvest-lock.schema.json",
   "title": "goldbach-harvest lock file",
   "type": "object",
-  "required": ["schema_version", "tasks"],
+  "required": [
+    "schema_version",
+    "tasks"
+  ],
   "additionalProperties": false,
   "properties": {
     "schema_version": {
@@ -14,7 +17,14 @@
       "description": "Harvested tasks keyed by Goldbach task ID.",
       "additionalProperties": {
         "type": "object",
-        "required": ["module", "source", "upstream_commit", "needs_shim", "harvested_at", "files"],
+        "required": [
+          "module",
+          "source",
+          "upstream_commit",
+          "needs_shim",
+          "harvested_at",
+          "files"
+        ],
         "additionalProperties": false,
         "properties": {
           "module": {
@@ -44,5 +54,6 @@
         }
       }
     }
-  }
+  },
+  "description": "Legacy single-file lock (schema_version 1). New harvests write per-task files under <target_dir>/.locks/."
 }

@@ -23,5 +23,6 @@ target_dir = "{{TARGET_DIR}}"
 # base_branch = "main"
 # max_closure = 64
 # require_verified_index = false
-# aggregate_imports = false          # also generate <target_dir>.lean importing harvested modules
+# aggregate_imports = false          # also generate <target_dir>.lean importing harvested (non-shim) modules
+# max_tasks_per_pr = 10              # split large harvests into batches of at most N tasks per PR
 # verified_index_url = "https://www.goldbach.tech/verified-imports.json"

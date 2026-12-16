@@ -27,7 +27,9 @@ from goldbach_harvest.core import (  # noqa: E402
     build_plan,
     load_config,
     load_lock,
+    load_lock_store,
     load_verified_index,
+    find_case_collisions,
     normalize_source_prefix,
     source_matches,
     strip_lean_comments_and_strings,
@@ -301,16 +303,20 @@ class CoreTests(unittest.TestCase):
         self.assertIsNone(result["prs"].get("ready"))
         remote_ready = git(self.remote, "show", "harvest/ready/t1:Harvested/Conjectures/Demo/MainThm.lean")
         self.assertIn("theorem main_thm", remote_ready)
-        lock_ready = json.loads(git(self.remote, "show", "harvest/ready/t1:Harvested/harvest-lock.json"))
-        self.assertIn("task-proof", lock_ready["tasks"])
-        self.assertIn("Conjectures/Demo/MainThm.lean", lock_ready["tasks"]["task-proof"]["files"])
-        self.assertNotIn("task-shim", lock_ready["tasks"])
-        shim_lock = json.loads(git(self.remote, "show", "harvest/needs-shim/t1:Harvested/harvest-lock.json"))
-        self.assertIn("task-shim", shim_lock["tasks"])
-        self.assertNotIn("task-proof", shim_lock["tasks"])
+        lock_proof = json.loads(git(self.remote, "show", "harvest/ready/t1:Harvested/.locks/task-proof.json"))
+        self.assertEqual(lock_proof["schema_version"], 2)
+        self.assertEqual(lock_proof["task_id"], "task-proof")
+        self.assertIn("Conjectures/Demo/MainThm.lean", lock_proof["files"])
+        ready_files = git(self.remote, "ls-tree", "-r", "--name-only", "harvest/ready/t1").splitlines()
+        self.assertNotIn("Harvested/harvest-lock.json", ready_files)
+        self.assertIn("Harvested/.locks/task-proof.json", ready_files)
+        self.assertNotIn("Harvested/.locks/task-shim.json", ready_files)
+        shim_lock = json.loads(git(self.remote, "show", "harvest/needs-shim/t1:Harvested/.locks/task-shim.json"))
+        self.assertEqual(shim_lock["task_id"], "task-shim")
         shim_files = git(self.remote, "ls-tree", "-r", "--name-only", "harvest/needs-shim/t1")
         self.assertIn("Harvested/Conjectures/Demo/ShimThm.lean", shim_files)
         self.assertNotIn("Harvested/Conjectures/Demo/MainThm.lean", shim_files)
+        self.assertNotIn("Harvested/.locks/task-proof.json", shim_files)
         authors = git(self.remote, "log", "--format=%an", "main..harvest/ready/t1").splitlines()
         self.assertTrue(authors and all(a == "Original Author" for a in authors))
         # The main working tree is never modified by publishing.
@@ -321,19 +327,31 @@ class CoreTests(unittest.TestCase):
         self.assertIn("refs/heads/harvest/ready/t1", refs)
         self.assertIn("refs/heads/harvest/needs-shim/t1", refs)
 
-    def test_lock_skips_on_second_plan(self) -> None:
+    def test_lock_skips_on_second_plan_and_legacy_compat(self) -> None:
         plan = self.plan()
         publish_plan(
             self.config, self.target, self.lock_path, load_lock(self.lock_path), plan,
             dry_run=False, no_pr=True, run_id="t2",
         )
-        lock_text = git(self.remote, "show", "harvest/ready/t2:Harvested/harvest-lock.json")
-        lock_file = self.root / "lock.json"
-        lock_file.write_text(lock_text, encoding="utf-8")
-        lock = load_lock(lock_file)
-        plan2 = build_plan(self.config, self.target, self.upstream, lock, VerifiedIndex.disabled())
+        legacy_dir = self.root / "lockstore" / "Harvested"
+        locks_dir = legacy_dir / ".locks"
+        locks_dir.mkdir(parents=True)
+        for task_id in ("task-proof", "task-problem"):
+            locks_dir.joinpath(f"{task_id}.json").write_text(
+                git(self.remote, "show", f"harvest/ready/t2:Harvested/.locks/{task_id}.json"),
+                encoding="utf-8",
+            )
+        # Legacy single-file entries still load alongside per-task locks.
+        legacy_dir.joinpath("harvest-lock.json").write_text(
+            json.dumps({"schema_version": 1, "tasks": {"task-locked": {"module": "Conjectures.Demo.LockedThm", "files": {}}}}),
+            encoding="utf-8",
+        )
+        store = load_lock_store(legacy_dir / "harvest-lock.json")
+        self.assertIn("task-locked", store.tasks)
+        plan2 = build_plan(self.config, self.target, self.upstream, store, VerifiedIndex.disabled())
         self.assertIn("task-proof", plan2.locked)
         self.assertIn("task-problem", plan2.locked)
+        self.assertIn("task-locked", plan2.locked)
         self.assertNotIn("task-proof", [t.task_id for t in plan2.ready])
 
 
@@ -536,8 +554,9 @@ class NewFeatureTests(unittest.TestCase):
             plan = build_plan(cfg, self.target, self.upstream, load_lock(self.lock_path), VerifiedIndex.disabled())
         self.assertEqual([t.task_id for t in plan.ready], ["L-dyn-1"])
         self.assertEqual(plan.ready[0].upstream_author["name"], "Original Author")
-        blocked = {b["id"]: b for b in plan.blocked}
-        self.assertEqual(blocked["L-dyn-missing"]["reason"], "proof_missing_from_upstream")
+        deferred = {d["id"]: d for d in plan.deferred}
+        self.assertEqual(deferred["L-dyn-missing"]["reason"], "verified_proof_not_in_upstream")
+        self.assertEqual(plan.counts()["deferred"], 1)
         api_requests = [r for r in self.state["requests"] if r[1].startswith("/api/v1/tasks")]
         self.assertEqual(len(api_requests), 3)  # two 503s then success
 
@@ -626,6 +645,69 @@ class NewFeatureTests(unittest.TestCase):
         with self.assertRaises(HarvestError):
             core_load_lock(bad)
 
+    def test_batched_publishing_and_per_task_locks(self) -> None:
+        cfg = dataclasses.replace(self.config, max_tasks_per_pr=1)
+        locked = {"schema_version": 1, "tasks": {"task-locked": {"module": "Conjectures.Demo.LockedThm", "files": {}}}}
+        plan = build_plan(cfg, self.target, self.upstream, locked, VerifiedIndex.disabled())
+        result = publish_plan(
+            cfg, self.target, self.lock_path, load_lock(self.lock_path), plan,
+            dry_run=False, no_pr=True, run_id="batch1",
+        )
+        self.assertEqual(result["branches"]["ready"], "harvest/ready/batch1-p1")
+        self.assertEqual(len(result["batches"]["ready"]), 2)
+        self.assertEqual(result["batches"]["ready"][0]["branch"], "harvest/ready/batch1-p1")
+        self.assertEqual(result["batches"]["ready"][1]["branch"], "harvest/ready/batch1-p2")
+        self.assertEqual(result["batches"]["needs_shim"][0]["branch"], "harvest/needs-shim/batch1")
+        # Each ready batch carries its own per-task lock, never a shared lock file.
+        p1 = git(self.remote, "ls-tree", "-r", "--name-only", "harvest/ready/batch1-p1").splitlines()
+        p2 = git(self.remote, "ls-tree", "-r", "--name-only", "harvest/ready/batch1-p2").splitlines()
+        self.assertIn("Harvested/.locks/task-problem.json", p1)
+        self.assertNotIn("Harvested/.locks/task-proof.json", p1)
+        self.assertIn("Harvested/.locks/task-proof.json", p2)
+        self.assertNotIn("Harvested/.locks/task-problem.json", p2)
+
+    def test_locked_refuted_alert_case_collision_and_symlink(self) -> None:
+        lock = {"schema_version": 1, "tasks": {
+            "task-locked": {"module": "Conjectures.Demo.LockedThm", "files": {}},
+        }}
+        # A previously harvested task whose record is now refuted still alerts.
+        gaps_path = self.upstream / "research" / "gaps.json"
+        gaps = json.loads(gaps_path.read_text())
+        for entry in gaps["gaps"]:
+            if entry["id"] == "task-locked":
+                entry["refutation"] = {"status": "verified", "pr": 9}
+        gaps_path.write_text(json.dumps(gaps))
+        plan = build_plan(self.config, self.target, self.upstream, lock, VerifiedIndex.disabled())
+        alerts = {a["id"]: a for a in plan.refuted}
+        self.assertIn("task-locked", alerts)
+        self.assertTrue(alerts["task-locked"]["previously_harvested"])
+        self.assertNotIn("task-locked", plan.locked)
+
+        # Pure case collision detection.
+        self.assertEqual(find_case_collisions(["A/X.lean", "a/x.lean"]), [("A/X.lean", "a/x.lean")])
+        self.assertEqual(find_case_collisions(["A/X.lean", "B/x.lean"]), [])
+
+        # Existing target file with different casing blocks the task.
+        existing = self.target / "Harvested/Conjectures/Demo/mainthm.lean"
+        existing.write_bytes((self.upstream / MAIN_FILE).read_bytes())
+        plan2 = build_plan(self.config, self.target, self.upstream, {}, VerifiedIndex.disabled())
+        blocked = {b["id"]: b for b in plan2.blocked}
+        self.assertEqual(blocked["task-proof"]["reason"], "target_conflict")
+        self.assertIn("case collision", blocked["task-proof"]["detail"])
+
+        # Upstream symlink is rejected by the reader.
+        sym_repo = self.root / "symup"
+        init_repo(sym_repo)
+        outside = self.root / "outside.lean"
+        write(outside, "import Mathlib\n")
+        link = sym_repo / "lean/Conjectures/Demo/Link.lean"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(outside, link)
+        from goldbach_harvest.core import UpstreamView
+        view = UpstreamView(sym_repo)
+        with self.assertRaises(HarvestError):
+            view.read("lean/Conjectures/Demo/Link.lean")
+
     def test_aggregate_imports_and_conflict(self) -> None:
         cfg = dataclasses.replace(self.config, aggregate_imports=True)
         plan = build_plan(cfg, self.target, self.upstream, load_lock(self.lock_path), VerifiedIndex.disabled())
@@ -637,9 +719,9 @@ class NewFeatureTests(unittest.TestCase):
         self.assertTrue(aggregate.startswith("-- Generated by goldbach-harvest."))
         self.assertIn("import Conjectures.Demo.MainThm", aggregate)
         self.assertIn("import Conjectures.Demo.Problem", aggregate)
-        shim_aggregate = git(self.remote, "show", "harvest/needs-shim/agg1:Harvested.lean")
-        self.assertIn("import Conjectures.Demo.ShimThm", shim_aggregate)
-        self.assertNotIn("import Conjectures.Demo.MainThm", shim_aggregate)
+        shim_files = git(self.remote, "ls-tree", "-r", "--name-only", "harvest/needs-shim/agg1").splitlines()
+        self.assertNotIn("Harvested.lean", shim_files)
+        self.assertIn("Harvested/.locks/task-shim.json", shim_files)
 
         write(self.target / "Harvested.lean", "-- hand written\n")
         plan2 = build_plan(cfg, self.target, self.upstream, {"schema_version": 1, "tasks": {}}, VerifiedIndex.disabled())

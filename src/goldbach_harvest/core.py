@@ -77,7 +77,7 @@ def request_with_retries(
     retries: int = 3,
 ) -> tuple[int, dict[str, str], bytes]:
     """Perform an HTTP request with exponential backoff and Retry-After support."""
-    request_headers = {"User-Agent": "goldbach-harvest/0.1.2"}
+    request_headers = {"User-Agent": "goldbach-harvest/0.2.0"}
     if headers:
         request_headers.update(headers)
     last_error: HTTPRequestError | None = None
@@ -136,6 +136,7 @@ class Config:
     api_desks: tuple[str, ...] = ()
     batch_manifest_paths: tuple[str, ...] = ()
     aggregate_imports: bool = False
+    max_tasks_per_pr: int = 10
 
     @property
     def lock_rel(self) -> str:
@@ -262,6 +263,9 @@ def load_config(path: Path) -> Config:
     aggregate_imports = section.get("aggregate_imports", False)
     if not isinstance(aggregate_imports, bool):
         raise HarvestError("[harvest].aggregate_imports must be a boolean")
+    max_tasks_per_pr = section.get("max_tasks_per_pr", 10)
+    if not isinstance(max_tasks_per_pr, int) or isinstance(max_tasks_per_pr, bool) or max_tasks_per_pr < 1:
+        raise HarvestError("[harvest].max_tasks_per_pr must be a positive integer")
     return Config(
         source_prefixes=prefixes,
         source_contains=source_contains,
@@ -279,10 +283,28 @@ def load_config(path: Path) -> Config:
         api_desks=api_desks,
         batch_manifest_paths=batch_manifests,
         aggregate_imports=aggregate_imports,
+        max_tasks_per_pr=max_tasks_per_pr,
     )
 
 
+def _validate_task_entry(task_id: str, entry: Any, path: Path) -> dict[str, Any]:
+    if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id) or not isinstance(entry, dict):
+        raise HarvestError(f"invalid lock entry for {task_id!r} in {path}")
+    if "module" in entry and not isinstance(entry["module"], str):
+        raise HarvestError(f"invalid lock module for {task_id!r} in {path}")
+    files = entry.get("files", {})
+    if not isinstance(files, dict) or not all(
+        isinstance(key, str)
+        and isinstance(value, str)
+        and re.fullmatch(r"[0-9a-f]{64}", value)
+        for key, value in files.items()
+    ):
+        raise HarvestError(f"invalid lock files map for {task_id!r} in {path}")
+    return entry
+
+
 def load_lock(path: Path) -> dict[str, Any]:
+    """Load a legacy single-file harvest-lock.json (schema_version 1)."""
     if not path.exists():
         return {"schema_version": 1, "tasks": {}}
     try:
@@ -295,19 +317,8 @@ def load_lock(path: Path) -> dict[str, Any]:
         raise HarvestError(f"unsupported lock schema_version in {path}")
     data.setdefault("schema_version", 1)
     data.setdefault("tasks", {})
-    for task_id, entry in data["tasks"].items():
-        if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id) or not isinstance(entry, dict):
-            raise HarvestError(f"invalid lock entry for {task_id!r} in {path}")
-        if "module" in entry and not isinstance(entry["module"], str):
-            raise HarvestError(f"invalid lock module for {task_id!r} in {path}")
-        files = entry.get("files", {})
-        if not isinstance(files, dict) or not all(
-            isinstance(key, str)
-            and isinstance(value, str)
-            and re.fullmatch(r"[0-9a-f]{64}", value)
-            for key, value in files.items()
-        ):
-            raise HarvestError(f"invalid lock files map for {task_id!r} in {path}")
+    for task_id, entry in list(data["tasks"].items()):
+        data["tasks"][task_id] = _validate_task_entry(task_id, entry, path)
     return data
 
 
@@ -317,6 +328,66 @@ def write_lock(path: Path, lock: dict[str, Any]) -> None:
         json.dumps(lock, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
+
+
+@dataclasses.dataclass
+class LockStore:
+    """Merged view of legacy harvest-lock.json and per-task lock files."""
+
+    tasks: dict[str, dict[str, Any]]
+    legacy_path: Path
+    locks_dir: Path
+
+    def add(self, task_id: str, entry: dict[str, Any]) -> None:
+        self.tasks[task_id] = entry
+
+    def write_task(self, task_id: str, entry: dict[str, Any]) -> Path:
+        return write_task_lock(self.locks_dir, task_id, entry)
+
+
+def locks_dir_for(lock_path: Path) -> Path:
+    return lock_path.parent / ".locks"
+
+
+def write_task_lock(locks_dir: Path, task_id: str, entry: dict[str, Any]) -> Path:
+    if not TASK_ID_RE.fullmatch(task_id):
+        raise HarvestError(f"invalid task id for lock file: {task_id!r}")
+    _validate_task_entry(task_id, entry, locks_dir)
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    path = locks_dir / f"{task_id}.json"
+    payload = {"schema_version": 2, "task_id": task_id, **entry}
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return path
+
+
+def load_lock_store(lock_path: Path) -> LockStore:
+    """Load legacy lock entries and per-task locks, per-task taking precedence."""
+    tasks: dict[str, dict[str, Any]] = {}
+    if lock_path.exists():
+        tasks.update(load_lock(lock_path)["tasks"])
+    locks_dir = locks_dir_for(lock_path)
+    if locks_dir.is_dir():
+        for path in sorted(locks_dir.glob("*.json")):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise HarvestError(f"cannot read task lock {path}: {exc}") from exc
+            if not isinstance(data, dict) or data.get("schema_version", 2) != 2:
+                raise HarvestError(f"unsupported task lock file {path}")
+            task_id = data.get("task_id") or path.stem
+            entry = {key: value for key, value in data.items() if key not in ("schema_version", "task_id")}
+            _validate_task_entry(str(task_id), entry, path)
+            tasks[str(task_id)] = entry
+    return LockStore(tasks=tasks, legacy_path=lock_path, locks_dir=locks_dir)
+
+
+def lock_tasks_of(lock: Any) -> dict[str, dict[str, Any]]:
+    if isinstance(lock, LockStore):
+        return lock.tasks
+    if isinstance(lock, dict):
+        tasks = lock.get("tasks", {})
+        return tasks if isinstance(tasks, dict) else {}
+    return {}
 
 
 def _merge_record(target: dict[str, Any], incoming: dict[str, Any]) -> None:
@@ -515,31 +586,48 @@ class UpstreamView:
         except (OSError, subprocess.CalledProcessError):
             return False
 
-    def tree(self) -> set[str]:
+    def tree(self) -> dict[str, str]:
+        """Map tracked path to git mode (100644/100755/120000/160000/...)."""
         if self._tree is None:
             if not self.is_git:
-                self._tree = set()
+                self._tree = {}
             else:
                 try:
                     raw = subprocess.check_output(
-                        ["git", "-C", str(self.root), "ls-tree", "-r", "--name-only", "HEAD"],
+                        ["git", "-C", str(self.root), "ls-tree", "-r", "HEAD"],
                         stderr=subprocess.DEVNULL,
                     )
-                    self._tree = set(raw.decode("utf-8", "surrogateescape").splitlines())
+                    entries: dict[str, str] = {}
+                    for line in raw.decode("utf-8", "surrogateescape").splitlines():
+                        meta, sep, path = line.partition("\t")
+                        if not sep:
+                            continue
+                        parts = meta.split()
+                        if len(parts) >= 3:
+                            entries[path] = parts[0]
+                    self._tree = entries
                 except (OSError, subprocess.CalledProcessError) as exc:
                     raise HarvestError(f"cannot list upstream tree: {exc}") from exc
         return self._tree
 
     def exists(self, rel_path: str) -> bool:
-        if (self.root / rel_path).is_file():
+        local = self.root / rel_path
+        if local.is_symlink():
+            return True
+        if local.is_file():
             return True
         return self.is_git and rel_path in self.tree()
 
     def read(self, rel_path: str) -> bytes:
         local = self.root / rel_path
+        if local.is_symlink():
+            raise HarvestError(f"{rel_path} is a symlink in the upstream checkout")
         if local.is_file():
             return local.read_bytes()
         if self.is_git and rel_path in self.tree():
+            mode = self.tree()[rel_path]
+            if mode not in ("100644", "100755"):
+                raise HarvestError(f"{rel_path} has unsupported git mode {mode}")
             try:
                 return subprocess.check_output(
                     ["git", "-C", str(self.root), "show", f"HEAD:{rel_path}"],
@@ -897,6 +985,7 @@ class Plan:
     candidates: int
     upstream_commit: str
     warnings: list[str] = dataclasses.field(default_factory=list)
+    deferred: list[dict[str, str]] = dataclasses.field(default_factory=list)
 
     @property
     def adopt_only(self) -> list[TaskPlan]:
@@ -928,6 +1017,7 @@ class Plan:
             "refuted": len(self.refuted),
             "locked": len(self.locked),
             "open": self.open_count,
+            "deferred": len(self.deferred),
             **self.index_counts(),
         }
 
@@ -941,7 +1031,37 @@ class Plan:
             "blocked": self.blocked,
             "refuted": self.refuted,
             "locked": self.locked,
+            "deferred": self.deferred,
         }
+
+
+def find_case_collisions(paths: list[str]) -> list[tuple[str, str]]:
+    seen: dict[str, str] = {}
+    collisions: list[tuple[str, str]] = []
+    for path in paths:
+        key = path.lower()
+        if key in seen and seen[key] != path:
+            collisions.append((seen[key], path))
+        else:
+            seen[key] = path
+    return collisions
+
+
+def _existing_target_case_map(repo_root: Path, target_dir: str) -> dict[str, str]:
+    base = (repo_root / target_dir).resolve()
+    if not base.is_dir():
+        return {}
+    mapping: dict[str, str] = {}
+    root_resolved = repo_root.resolve()
+    for directory, _dirs, files in os.walk(base):
+        for name in files:
+            full = Path(directory) / name
+            try:
+                rel = full.relative_to(root_resolved).as_posix()
+            except ValueError:
+                continue
+            mapping[rel.lower()] = rel
+    return mapping
 
 
 def build_plan(
@@ -995,14 +1115,16 @@ def build_plan(
                     "goldbach-harvest marker; refusing to overwrite it"
                 )
 
-    lock_tasks: dict[str, Any] = lock.get("tasks", {})
+    lock_tasks: dict[str, Any] = lock_tasks_of(lock)
     locked_ids: list[str] = []
     ready: list[TaskPlan] = []
     shim: list[TaskPlan] = []
     blocked: list[dict[str, str]] = []
     refuted: list[dict[str, Any]] = []
+    deferred: list[dict[str, str]] = []
     candidates = 0
     open_count = 0
+    existing_target_cases = _existing_target_case_map(repo_root, config.target_dir)
 
     for task_id, record in sorted(records.items()):
         if not record_matches(record, config):
@@ -1010,7 +1132,23 @@ def build_plan(
         source = record.get("source")
         candidates += 1
         if task_id in lock_tasks:
-            locked_ids.append(task_id)
+            refutation = record.get("refutation")
+            status_value = str(record.get("status") or "").lower()
+            active_refutation = isinstance(refutation, dict) and refutation.get("status") not in ("rejected", "withdrawn")
+            if active_refutation or status_value == "refuted":
+                module_value = record.get("module")
+                module_name = module_value if isinstance(module_value, str) else ""
+                refuted.append(
+                    {
+                        "id": task_id,
+                        "module": module_name,
+                        "source": str(source or ""),
+                        "refutation": refutation if isinstance(refutation, dict) else {"status": "refuted"},
+                        "previously_harvested": True,
+                    }
+                )
+            else:
+                locked_ids.append(task_id)
             continue
         if aggregate_conflict:
             blocked.append({"id": task_id, "reason": "aggregate_conflict", "detail": aggregate_conflict})
@@ -1037,7 +1175,16 @@ def build_plan(
                         "refutation": {"status": "refuted"},
                     }
                 )
-            elif isinstance(verified, dict) or status_value in ("proved", "resolved"):
+            elif isinstance(verified, dict):
+                deferred.append(
+                    {
+                        "id": task_id,
+                        "module": module,
+                        "reason": "verified_proof_not_in_upstream",
+                        "detail": f"{module} has verified_proof but {file_rel} is not in the upstream checkout yet",
+                    }
+                )
+            elif status_value in ("proved", "resolved"):
                 blocked.append(
                     {
                         "id": task_id,
@@ -1059,23 +1206,29 @@ def build_plan(
         if isinstance(verified, dict):
             expected_sha = str(verified.get("entry_sha256") or "").lower()
             if expected_sha and expected_sha != files[0].sha256:
-                blocked.append(
+                deferred.append(
                     {
                         "id": task_id,
-                        "reason": "verification_failed",
-                        "detail": f"verified_proof entry_sha256 {expected_sha[:12]}… != file {files[0].sha256[:12]}…",
+                        "module": module,
+                        "reason": "verified_proof_digest_mismatch",
+                        "detail": f"verified_proof entry_sha256 {expected_sha[:12]}… != upstream file {files[0].sha256[:12]}…",
                     }
                 )
                 continue
-        # Target tree checks: never overwrite differing files.
+        # Target tree checks: never overwrite differing files and reject case collisions.
         conflicts: list[str] = []
         missing: list[str] = []
         base = repo_root.resolve()
+        for left, right in find_case_collisions([item.target_rel for item in files]):
+            conflicts.append(f"{right} (case collision with {left})")
         for item in files:
             rel_parts = Path(item.target_rel).parts
             bad_parent = any(base.joinpath(*rel_parts[:i]).is_symlink() for i in range(1, len(rel_parts)))
             target_path = base.joinpath(*rel_parts)
-            if bad_parent or target_path.is_symlink():
+            existing_case = existing_target_cases.get(item.target_rel.lower())
+            if existing_case and existing_case != item.target_rel:
+                conflicts.append(f"{item.target_rel} (case collision with existing {existing_case})")
+            elif bad_parent or target_path.is_symlink():
                 conflicts.append(f"{item.target_rel} (symlink)")
             elif target_path.exists():
                 if not target_path.is_file():
@@ -1124,6 +1277,7 @@ def build_plan(
         candidates=candidates,
         upstream_commit=upstream_commit,
         warnings=warnings,
+        deferred=deferred,
     )
 
 

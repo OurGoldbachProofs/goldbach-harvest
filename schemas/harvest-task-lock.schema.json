@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/OurGoldbachProofs/goldbach-harvest/schemas/harvest-task-lock.schema.json",
+  "title": "goldbach-harvest per-task lock file",
+  "type": "object",
+  "required": ["schema_version", "task_id", "module", "source", "upstream_commit", "needs_shim", "harvested_at", "files"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": 2 },
+    "task_id": { "type": "string" },
+    "module": { "type": "string", "pattern": "^Conjectures\\." },
+    "source": { "type": "string" },
+    "upstream_commit": { "type": "string" },
+    "needs_shim": { "type": "boolean" },
+    "harvested_at": { "type": "string" },
+    "files": {
+      "type": "object",
+      "description": "Target-relative path (under target_dir) to sha256 of the exact file bytes.",
+      "additionalProperties": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+    }
+  }
+}

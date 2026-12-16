@@ -14,7 +14,7 @@ from .core import HarvestError, normalize_source_prefix
 from .publish import GitHubAPI, PublishError
 
 TEMPLATES = Path(__file__).resolve().parents[2] / "templates"
-DEFAULT_REUSABLE_REF = "v0.1.2"
+DEFAULT_REUSABLE_REF = "v0.2.0"
 
 
 def _token(explicit: str = "") -> str:

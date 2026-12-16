@@ -54,7 +54,7 @@ open duplicate PRs.
 
 Copy [`templates/harvest.toml`](templates/harvest.toml) and
 [`templates/harvest.yml`](templates/harvest.yml) into the target repository, replacing
-`{{PREFIXES}}`, `{{TARGET_DIR}}`, `{{CRON}}` and `{{REF}}` (`v0.1.2`).
+`{{PREFIXES}}`, `{{TARGET_DIR}}`, `{{CRON}}` and `{{REF}}` (`v0.2.0`).
 
 Required caller permissions (already in the template):
 
@@ -74,7 +74,7 @@ permissions:
 > ```yaml
 > jobs:
 >   harvest:
->     uses: OurGoldbachProofs/goldbach-harvest/.github/workflows/harvest-reusable.yml@v0.1.2
+>     uses: OurGoldbachProofs/goldbach-harvest/.github/workflows/harvest-reusable.yml@v0.2.0
 >     with:
 >       config_path: harvest.toml
 >     secrets:
@@ -105,10 +105,11 @@ target_dir = "Harvested"
 | `verified_index_url` | `https://www.goldbach.tech/verified-imports.json` | Trusted-imports digest index; use `"none"` to disable. |
 | `require_verified_index` | `false` | If `true`, every closure module must be listed in `verified-imports.json` with a matching digest (index unavailable is an error). |
 | `max_closure` | `64` | Maximum size of the transitive `Conjectures.*` closure. |
+| `max_tasks_per_pr` | `10` | Split a large ready/needs-shim group into batches of at most this many tasks per branch/PR. |
 | `api_base_url` | `""` | Optional platform base URL (e.g. `https://www.goldbach.tech`). Enables reading `GET /api/v1/tasks?status=all` for dynamic-desk tasks, including `verified_proof.entry_file` / `entry_sha256`. |
 | `api_desks` | `[]` | Optional desk slugs sent as `desk=` when querying `/api/v1/tasks`. |
 | `batch_manifest_paths` | `[]` | Extra local JSON manifests (task object, list, or `{"tasks": [...]}`) relative to the repository root. |
-| `aggregate_imports` | `false` | If `true`, maintain `<target_dir>.lean` importing every harvested module (refuses to overwrite a file without the generated marker). |
+| `aggregate_imports` | `false` | If `true`, maintain `<target_dir>.lean` importing every harvested non-shim module (refuses to overwrite a file without the generated marker; needs-shim modules never touch it). |
 
 ## What a run does
 
@@ -124,9 +125,16 @@ target_dir = "Harvested"
    - module file exists on `main` → **proved** → harvest candidate;
    - file missing and the record carries a `refutation` (or `status == "refuted"`) →
      **refuted** → alert Issue;
-   - file missing while marked `status == "proved"` / `resolved` or carrying
-     `verified_proof` → blocked as `proof_missing_from_upstream`;
+   - file missing while marked `status == "proved"` / `resolved` → blocked as
+     `proof_missing_from_upstream`;
+   - file missing while the task carries API `verified_proof`, or its
+     `entry_sha256` differs from the upstream file → **deferred**
+     (`verified_proof_not_in_upstream` / `verified_proof_digest_mismatch`); it is
+     retried on the next run instead of aborting or opening a bogus PR;
    - otherwise **open** → ignored.
+   A task already in the lock whose source record later carries a refutation (or
+   `status == "refuted"`) is NOT silently skipped: it emits a refuted alert Issue
+   marked as previously harvested.
 4. **Resolve closure** — parses `import` lines (after stripping Lean comments/strings),
    follows every `Conjectures.*` import transitively, allows `Mathlib.*`, and rejects any
    unknown external import.
@@ -140,48 +148,63 @@ target_dir = "Harvested"
      digest; unlisted modules are allowed by default (a missing index degrades to a
      warning). Set `require_verified_index = true` to require every module to be listed;
    - dynamic records also check `verified_proof.entry_sha256` when present;
+   - upstream git symlinks / submodules (`120000` / `160000`) and filesystem symlinks
+     are rejected; paths that differ only by case (within a closure or against existing
+     target files) are rejected as case collisions;
    - target tree: matching existing files are kept; differing files or symlinks block the
      task (`target_conflict`). Nothing is ever overwritten;
    - if both the target repository (`lean-toolchain` at root) and upstream
      (`lean/lean-toolchain`) declare a toolchain and they differ, the report includes a
      warning.
 6. **Publish** (skipped with `--dry-run`):
-   - **ready** modules → branch `harvest/ready/<run-id>`, one commit per task using the
-     upstream file's original Git author as commit author, then a non-draft PR;
+   - **ready** modules → branch `harvest/ready/<run-id>` (batched as `-p1`, `-p2`, … when
+     a group exceeds `max_tasks_per_pr`), one commit per task using the upstream file's
+     original Git author as commit author, then non-draft PR(s);
    - modules importing the GRH baseline (`Main`, `Statements`, `Lib.*`, `New.*`) →
-     branch `harvest/needs-shim/<run-id>` and a **draft** PR (the target repository still
-     needs the `grh_show_term` Lean library);
+     branch `harvest/needs-shim/<run-id>` (same batching) and **draft** PR(s) (the target
+     repository still needs the `grh_show_term` Lean library);
    - **refuted** tasks → one Issue `[goldbach-harvest] refuted: <task-id>`; existing
-     issues and open PRs are de-duplicated.
+     issues and open PRs are de-duplicated. Locked tasks that become refuted later also
+     produce this alert.
 
-Each task commit updates `harvest-lock.json` (and `<target_dir>.lean` when
-`aggregate_imports = true`) in the same PR, so a merged PR is never proposed again. If a
-PR is closed without merging, the next run proposes it again. Branches are built and
-pushed in a temporary detached `git worktree` per group, so a failed push or API call
-never leaves the target checkout dirty or switches its branch.
+Each task commit adds its own lock file `Harvested/.locks/<task-id>.json` (and the
+non-shim aggregate `<target_dir>.lean` when `aggregate_imports = true`) in the same PR, so
+parallel ready and needs-shim PRs never touch the same lock file and a merged PR is never
+proposed again. If a PR is closed without merging, the next run proposes it again.
+Branches are built and pushed in a temporary detached `git worktree` per batch, so a
+failed push or API call never leaves the target checkout dirty or switches its branch.
+PR bodies above 60 KB automatically fall back to a compact summary (markers preserved);
+a body that would still exceed GitHub's 64 KB limit fails with a clear error.
 
-### Lock file
+### Lock files
+
+New harvests write one file per task, which makes parallel PRs conflict-free:
+
+```text
+Harvested/.locks/L-example-task.json
+```
 
 ```json
 {
-  "schema_version": 1,
-  "tasks": {
-    "L-example-task": {
-      "module": "Conjectures.Example",
-      "source": "https://github.com/owner/repo/blob/sha/file.lean",
-      "upstream_commit": "…",
-      "needs_shim": false,
-      "harvested_at": "2026-12-16T12:00:00Z",
-      "files": {
-        "Conjectures/Example.lean": "<sha256>"
-      }
-    }
+  "schema_version": 2,
+  "task_id": "L-example-task",
+  "module": "Conjectures.Example",
+  "source": "https://github.com/owner/repo/blob/sha/file.lean",
+  "upstream_commit": "…",
+  "needs_shim": false,
+  "harvested_at": "2026-12-16T12:00:00Z",
+  "files": {
+    "Conjectures/Example.lean": "<sha256>"
   }
 }
 ```
 
 `files` keys are relative to `target_dir`; values are the sha256 of the exact file bytes.
-Schema: [`schemas/harvest-lock.schema.json`](schemas/harvest-lock.schema.json).
+Schema: [`schemas/harvest-task-lock.schema.json`](schemas/harvest-task-lock.schema.json).
+Legacy single-file `Harvested/harvest-lock.json` (schema_version 1,
+[`schemas/harvest-lock.schema.json`](schemas/harvest-lock.schema.json)) is still read and
+merged; it is never rewritten, so existing repositories keep working without migration.
+Per-task entries take precedence over legacy entries.
 
 For repositories that already contain mirrored files, run once with `--adopt-existing`
 (`adopt_existing: true` in the reusable workflow) to record matching files in the lock
@@ -220,7 +243,7 @@ authors fall back to the GitHub commits API when the upstream clone is shallow.
 The action [`action.yml`](action.yml) wraps the CLI and can also be used as a step:
 
 ```yaml
-- uses: OurGoldbachProofs/goldbach-harvest@v0.1.2
+- uses: OurGoldbachProofs/goldbach-harvest@v0.2.0
   with:
     config: harvest.toml
     upstream: .goldbach-upstream
@@ -262,11 +285,12 @@ python3 -m compileall -q src tests
 
 Tests cover configuration validation, selectors, comment/string stripping, the extended
 static audit, closure resolution, strict/optional verified-index checks, dynamic API and
-batch-manifest records, HTTP retry/backoff, target conflicts, adoption, worktree-isolated
-publishing with failure rollback, lock/aggregate generation, shallow-clone commit-author
-fallback, toolchain warnings, PR/issue creation and de-duplication against a mock GitHub
-API server, lock-file validation, gzip index decoding, and onboarding templates. Run
-`python3 -m unittest discover -s tests -v` (18 tests).
+batch-manifest records, HTTP retry/backoff, target conflicts, case collisions and symlink
+rejection, adoption, per-task and legacy lock handling, batched publishing, worktree
+isolation with failure rollback, deferred API races, locked-task refutation alerts,
+aggregate generation, shallow-clone commit-author fallback, toolchain warnings, PR/issue
+creation and de-duplication against a mock GitHub API server, gzip index decoding, and
+onboarding templates. Run `python3 -m unittest discover -s tests -v` (20 tests).
 
 ## Security notes
 
@@ -283,4 +307,4 @@ API server, lock-file validation, gzip index decoding, and onboarding templates.
 
 ## Version
 
-`v0.1.2` — MIT License.
+`v0.2.0` — MIT License.

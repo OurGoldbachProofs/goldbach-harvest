@@ -16,11 +16,14 @@ from .core import (
     Config,
     HarvestError,
     HTTPRequestError,
+    LockStore,
     Plan,
     TaskPlan,
     lock_entry,
+    lock_tasks_of,
+    locks_dir_for,
     request_with_retries,
-    write_lock,
+    write_task_lock,
 )
 
 TASK_MARKER = "<!-- goldbach-harvest:task:{} -->"
@@ -190,21 +193,25 @@ def write_task_files(repo_root: Path, task: TaskPlan) -> list[str]:
     return written
 
 
-def _update_aggregate(repo_root: Path, config: Config, lock_data: dict[str, Any]) -> str | None:
+def _update_aggregate(repo_root: Path, config: Config, lock_tasks: dict[str, Any]) -> str | None:
     if not config.aggregate_imports:
         return None
     aggregate_rel = f"{config.target_dir.rstrip('/')}.lean"
     aggregate_path = repo_root / aggregate_rel
     modules = sorted(
-        {entry.get("module") for entry in lock_data.get("tasks", {}).values() if isinstance(entry.get("module"), str)}
+        {
+            entry.get("module")
+            for entry in lock_tasks.values()
+            if isinstance(entry, dict) and not entry.get("needs_shim") and isinstance(entry.get("module"), str)
+        }
     )
     content = AGGREGATE_MARKER + "\n" + "".join(f"import {module}\n" for module in modules)
     if aggregate_path.exists():
         current = aggregate_path.read_text(encoding="utf-8", errors="replace")
-        if not current.startswith(AGGREGATE_MARKER) or current == content:
-            if current.startswith(AGGREGATE_MARKER):
-                return aggregate_rel
+        if not current.startswith(AGGREGATE_MARKER):
             raise PublishError(f"refusing to overwrite non-generated aggregate file {aggregate_rel}")
+        if current == content:
+            return aggregate_rel
     aggregate_path.parent.mkdir(parents=True, exist_ok=True)
     aggregate_path.write_text(content, encoding="utf-8")
     return aggregate_rel
@@ -213,22 +220,24 @@ def _update_aggregate(repo_root: Path, config: Config, lock_data: dict[str, Any]
 def _commit_task(
     repo_root: Path,
     task: TaskPlan,
-    lock_data: dict[str, Any],
-    lock_path: Path,
+    lock_state: dict[str, Any],
+    locks_dir: Path,
     config: Config,
     upstream_commit: str,
 ) -> None:
     write_task_files(repo_root, task)
-    lock_data.setdefault("tasks", {})[task.task_id] = lock_entry(task, upstream_commit, config.target_dir)
-    write_lock(lock_path, lock_data)
+    entry = lock_entry(task, upstream_commit, config.target_dir)
+    lock_state.setdefault("tasks", {})[task.task_id] = entry
+    lock_file = write_task_lock(locks_dir, task.task_id, entry)
     try:
-        lock_rel = str(lock_path.resolve().relative_to(repo_root.resolve()))
+        lock_rel = str(lock_file.resolve().relative_to(repo_root.resolve()))
     except ValueError as exc:
-        raise PublishError(f"lock file must live inside the repository: {lock_path}") from exc
+        raise PublishError(f"lock file must live inside the repository: {lock_file}") from exc
     paths = [lock_rel] + [item.target_rel for item in task.files]
-    aggregate_rel = _update_aggregate(repo_root, config, lock_data)
-    if aggregate_rel:
-        paths.append(aggregate_rel)
+    if not task.needs_shim:
+        aggregate_rel = _update_aggregate(repo_root, config, lock_state.get("tasks", {}))
+        if aggregate_rel:
+            paths.append(aggregate_rel)
     _run_git(repo_root, ["add", "--", *dict.fromkeys(paths)])
     staged = _run_git(repo_root, ["diff", "--cached", "--name-only"])
     if not staged:
@@ -276,7 +285,7 @@ def _pr_body(plan_tasks: list[TaskPlan], upstream_commit: str, needs_shim: bool)
         "",
         "- Every file exists on `goldbach-proofs` main and is copied byte-for-byte.",
         "- Transitive `Conjectures.*` import closure resolved; unsupported external imports are rejected.",
-        "- Static audit: no `sorry`, `admit`, `axiom`, `native_decide`, `implemented_by`, `@[extern]`, `unsafe`.",
+        "- Static audit: no `sorry`, `admit`, `axiom`, `native_decide`, `bv_decide`, `Float`, `implemented_by`, `@[extern]`, `unsafe`, `ofReduceBool`, `partial`, `initialize`.",
         "- Digest checked against `https://www.goldbach.tech/verified-imports.json` when listed.",
         "- Existing files are never overwritten; conflicts block the task.",
         "",
@@ -292,6 +301,32 @@ def _pr_body(plan_tasks: list[TaskPlan], upstream_commit: str, needs_shim: bool)
     for task in plan_tasks:
         lines.append(TASK_MARKER.format(task.task_id))
     return "\n".join(lines) + "\n"
+
+
+def _fit_pr_body(plan_tasks: list[TaskPlan], upstream_commit: str, needs_shim: bool) -> str:
+    body = _pr_body(plan_tasks, upstream_commit, needs_shim)
+    if len(body.encode("utf-8")) <= 60000:
+        return body
+    ids = ", ".join(f"`{task.task_id}`" for task in plan_tasks)
+    lines = [
+        f"Harvests **{len(plan_tasks)}** CI-verified module(s) from "
+        f"`CGandGameEngineLearner/goldbach-proofs` main at `{upstream_commit or 'unknown'}`.",
+        "",
+        "### Tasks",
+        "",
+        ids,
+        "",
+        "### Verification",
+        "",
+        "- Closure, static audit, digest index and conflict checks passed.",
+        "",
+        "<!-- goldbach-harvest-pr -->",
+    ]
+    lines += [TASK_MARKER.format(task.task_id) for task in plan_tasks]
+    slim = "\n".join(lines) + "\n"
+    if len(slim.encode("utf-8")) > 65536:
+        raise PublishError("pull request body exceeds GitHub's 65536-byte limit; lower max_tasks_per_pr")
+    return slim
 
 
 def _unique_branch(repo_root: Path, branch: str) -> str:
@@ -319,8 +354,8 @@ def _publish_group(
     slug: str,
     api: GitHubAPI | None,
     config: Config,
-    base_lock: dict[str, Any],
-    lock_path: Path,
+    base_lock_tasks: dict[str, Any],
+    locks_dir: Path,
     upstream_commit: str,
     tasks: list[TaskPlan],
     *,
@@ -333,20 +368,20 @@ def _publish_group(
     if not tasks:
         return {"branch": None, "pr_url": None, "tasks": []}
     branch = _unique_branch(repo_root, f"{branch_prefix}/{run_id}")
-    lock_rel = lock_path.resolve().relative_to(repo_root.resolve())
+    locks_dir_rel = locks_dir.resolve().relative_to(repo_root.resolve())
     with tempfile.TemporaryDirectory(prefix="goldbach-harvest-wt-") as tmp:
         worktree = Path(tmp) / "worktree"
         _run_git(repo_root, ["worktree", "add", "--detach", str(worktree), base_sha])
         try:
-            wt_lock = worktree / lock_rel
-            lock_state = copy.deepcopy(base_lock)
+            wt_locks_dir = worktree / locks_dir_rel
+            lock_state = {"schema_version": 1, "tasks": copy.deepcopy(base_lock_tasks)}
             for task in tasks:
-                _commit_task(worktree, task, lock_state, wt_lock, config, upstream_commit)
+                _commit_task(worktree, task, lock_state, wt_locks_dir, config, upstream_commit)
             _run_git(worktree, ["push", "origin", f"HEAD:refs/heads/{branch}"])
             pr_url = None
             if not no_pr:
                 assert api is not None
-                body = _pr_body(tasks, upstream_commit, draft)
+                body = _fit_pr_body(tasks, upstream_commit, draft)
                 pr = api.request(
                     "POST",
                     f"/repos/{slug}/pulls",
@@ -362,11 +397,15 @@ def _publish_group(
             )
 
 
+def _chunks(tasks: list[TaskPlan], size: int) -> list[list[TaskPlan]]:
+    return [tasks[i : i + size] for i in range(0, len(tasks), size)]
+
+
 def publish_plan(
     config: Config,
     repo_root: Path,
     lock_path: Path,
-    lock: dict[str, Any],
+    lock: LockStore | dict[str, Any],
     plan: Plan,
     *,
     dry_run: bool,
@@ -379,12 +418,15 @@ def publish_plan(
         "prs": {},
         "issues": [],
         "skipped_existing_pr": [],
+        "pr_urls": {},
+        "batches": {},
     }
     if dry_run:
         return result
 
     repo_root = repo_root.resolve()
     lock_path = lock_path.resolve()
+    locks_dir = lock.locks_dir if isinstance(lock, LockStore) else locks_dir_for(lock_path)
     api: GitHubAPI | None = None
     slug = ""
     if not no_pr:
@@ -404,51 +446,57 @@ def publish_plan(
     ensure_clean_tracked_tree(repo_root)
     base_sha = _run_git(repo_root, ["rev-parse", "HEAD"])
     base_branch = default_base_branch(repo_root, config)
-    base_lock = copy.deepcopy(lock)
+    base_lock_tasks = copy.deepcopy(lock_tasks_of(lock))
 
-    if plan.ready:
-        info = _publish_group(
-            repo_root,
-            base_sha,
-            base_branch,
-            slug,
-            api,
-            config,
-            base_lock,
-            lock_path,
-            plan.upstream_commit,
+    groups = (
+        (
+            "ready",
             plan.ready,
-            branch_prefix="harvest/ready",
-            run_id=run_id,
-            title=f"harvest: import {len(plan.ready)} verified Goldbach module(s)",
-            draft=False,
-            no_pr=no_pr,
-        )
-        result["branches"]["ready"] = info["branch"]
-        if not no_pr:
-            result["prs"]["ready"] = info["pr_url"]
-
-    if plan.needs_shim:
-        info = _publish_group(
-            repo_root,
-            base_sha,
-            base_branch,
-            slug,
-            api,
-            config,
-            base_lock,
-            lock_path,
-            plan.upstream_commit,
+            "harvest/ready",
+            "harvest: import {} verified Goldbach module(s)",
+            False,
+        ),
+        (
+            "needs_shim",
             plan.needs_shim,
-            branch_prefix="harvest/needs-shim",
-            run_id=run_id,
-            title=f"harvest: draft import {len(plan.needs_shim)} verified Goldbach module(s) (needs GRH shim)",
-            draft=True,
-            no_pr=no_pr,
-        )
-        result["branches"]["needs_shim"] = info["branch"]
+            "harvest/needs-shim",
+            "harvest: draft import {} verified Goldbach module(s) (needs GRH shim)",
+            True,
+        ),
+    )
+    for key, tasks, prefix, title_template, draft in groups:
+        if not tasks:
+            continue
+        batches = _chunks(tasks, config.max_tasks_per_pr)
+        infos = []
+        for index, batch in enumerate(batches, start=1):
+            suffix = run_id if len(batches) == 1 else f"{run_id}-p{index}"
+            title = title_template.format(len(batch))
+            if len(batches) > 1:
+                title = f"{title} [batch {index}/{len(batches)}]"
+            info = _publish_group(
+                repo_root,
+                base_sha,
+                base_branch,
+                slug,
+                api,
+                config,
+                base_lock_tasks,
+                locks_dir,
+                plan.upstream_commit,
+                batch,
+                branch_prefix=prefix,
+                run_id=suffix,
+                title=title,
+                draft=draft,
+                no_pr=no_pr,
+            )
+            infos.append(info)
+        result["batches"][key] = infos
+        result["branches"][key] = infos[0]["branch"]
         if not no_pr:
-            result["prs"]["needs_shim"] = info["pr_url"]
+            result["pr_urls"][key] = [info["pr_url"] for info in infos]
+            result["prs"][key] = infos[0]["pr_url"]
 
     if plan.refuted and not no_pr:
         assert api is not None
@@ -457,8 +505,15 @@ def publish_plan(
             title = f"[goldbach-harvest] refuted: {alert['id']}"
             if title in titles:
                 continue
+            previously = ""
+            if alert.get("previously_harvested"):
+                previously = (
+                    "**This task was previously harvested into this repository and is now refuted.** "
+                    "Review or remove the harvested copy after checking the refutation.\n\n"
+                )
             body = (
-                "A task sourced from this repository has a published refutation in "
+                previously
+                + "A task sourced from this repository has a published refutation in "
                 "`goldbach-proofs` main.\n\n"
                 f"- Task: `{alert['id']}`\n"
                 f"- Module: `{alert['module']}`\n"
