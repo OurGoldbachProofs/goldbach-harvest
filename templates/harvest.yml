@@ -1,0 +1,24 @@
+name: Goldbach harvest
+
+on:
+  schedule:
+    - cron: "{{CRON}}"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Verify only; do not write files, push branches or open PRs"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  harvest:
+    uses: OurGoldbachProofs/goldbach-harvest/.github/workflows/harvest-reusable.yml@{{REF}}
+    with:
+      config_path: harvest.toml
+      dry_run: ${{ inputs.dry_run || false }}

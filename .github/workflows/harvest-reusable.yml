@@ -1,0 +1,87 @@
+name: Goldbach harvest (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      config_path:
+        description: Path to harvest.toml in the caller repository
+        type: string
+        required: false
+        default: harvest.toml
+      dry_run:
+        description: Verify only; do not write files, push branches or open PRs
+        type: boolean
+        required: false
+        default: false
+      goldbach_repo:
+        description: Upstream goldbach-proofs repository
+        type: string
+        required: false
+        default: CGandGameEngineLearner/goldbach-proofs
+      goldbach_ref:
+        description: Upstream ref to harvest from
+        type: string
+        required: false
+        default: main
+      verified_index:
+        description: URL or path to verified-imports.json, or "none"
+        type: string
+        required: false
+        default: https://www.goldbach.tech/verified-imports.json
+      adopt_existing:
+        description: Record already-present matching files in the lock file
+        type: boolean
+        required: false
+        default: false
+    secrets:
+      token:
+        description: Optional token used for pushes, pull requests and issues (defaults to github.token)
+        required: false
+    outputs:
+      summary:
+        description: One-line harvest counts
+        value: ${{ jobs.harvest.outputs.summary }}
+      pr_ready:
+        description: URL of the ready pull request
+        value: ${{ jobs.harvest.outputs.pr_ready }}
+      pr_needs_shim:
+        description: URL of the draft GRH-shim pull request
+        value: ${{ jobs.harvest.outputs.pr_needs_shim }}
+
+jobs:
+  harvest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      summary: ${{ steps.harvest.outputs.summary }}
+      pr_ready: ${{ steps.harvest.outputs.pr_ready }}
+      pr_needs_shim: ${{ steps.harvest.outputs.pr_needs_shim }}
+    steps:
+      - name: Checkout target repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Checkout goldbach-proofs (read-only)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ inputs.goldbach_repo }}
+          ref: ${{ inputs.goldbach_ref }}
+          path: .goldbach-upstream
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Harvest verified modules
+        id: harvest
+        uses: OurGoldbachProofs/goldbach-harvest@v0.1.0
+        with:
+          config: ${{ inputs.config_path }}
+          upstream: .goldbach-upstream
+          dry-run: ${{ inputs.dry_run }}
+          adopt-existing: ${{ inputs.adopt_existing }}
+          verified-index: ${{ inputs.verified_index }}
+        env:
+          GH_TOKEN: ${{ secrets.token || github.token }}
+          GITHUB_TOKEN: ${{ secrets.token || github.token }}
+          GITHUB_BASE_BRANCH: ${{ github.event.repository.default_branch }}

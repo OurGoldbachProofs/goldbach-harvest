@@ -1,0 +1,60 @@
+name: Goldbach Harvest
+description: Verify and import CI-verified Goldbach proof modules into this repository.
+inputs:
+  config:
+    description: Path to harvest.toml
+    required: false
+    default: harvest.toml
+  upstream:
+    description: Path to a goldbach-proofs checkout
+    required: false
+    default: .goldbach-upstream
+  dry-run:
+    description: Verify and report without writing files or opening PRs
+    required: false
+    default: "false"
+  adopt-existing:
+    description: Record already-present matching files in the lock file
+    required: false
+    default: "false"
+  verified-index:
+    description: URL or path to verified-imports.json, or "none"
+    required: false
+    default: "https://www.goldbach.tech/verified-imports.json"
+outputs:
+  summary:
+    description: One-line harvest counts
+    value: ${{ steps.harvest.outputs.summary }}
+  pr_ready:
+    description: URL of the ready pull request, if created
+    value: ${{ steps.harvest.outputs.pr_ready }}
+  pr_needs_shim:
+    description: URL of the draft pull request for modules needing a GRH shim, if created
+    value: ${{ steps.harvest.outputs.pr_needs_shim }}
+  blocked:
+    description: Number of blocked tasks
+    value: ${{ steps.harvest.outputs.blocked }}
+runs:
+  using: composite
+  steps:
+    - id: harvest
+      shell: bash
+      env:
+        HARVEST_CONFIG: ${{ inputs.config }}
+        HARVEST_UPSTREAM: ${{ inputs.upstream }}
+        HARVEST_DRY_RUN: ${{ inputs.dry-run }}
+        HARVEST_ADOPT: ${{ inputs.adopt-existing }}
+        HARVEST_VERIFIED_INDEX: ${{ inputs.verified-index }}
+      run: |
+        set -euo pipefail
+        args=(run --config "$HARVEST_CONFIG" --upstream "$HARVEST_UPSTREAM")
+        if [ -n "$HARVEST_VERIFIED_INDEX" ]; then
+          args+=(--verified-index "$HARVEST_VERIFIED_INDEX")
+        fi
+        case "${HARVEST_DRY_RUN,,}" in
+          true|1|yes) args+=(--dry-run) ;;
+        esac
+        case "${HARVEST_ADOPT,,}" in
+          true|1|yes) args+=(--adopt-existing) ;;
+        esac
+        python3 "$GITHUB_ACTION_PATH/src/run_harvest.py" "${args[@]}"
