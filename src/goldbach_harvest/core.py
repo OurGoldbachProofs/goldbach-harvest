@@ -14,6 +14,7 @@ import re
 import subprocess
 import tomllib
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -399,7 +400,38 @@ class TaskPlan:
         }
 
 
-def _upstream_author(upstream: Path, rel_path: str) -> dict[str, str]:
+def _api_upstream_author(rel_path: str, upstream_repo: str) -> dict[str, str]:
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+    if not token or not upstream_repo:
+        return {}
+    api_url = (os.environ.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
+    url = f"{api_url}/repos/{upstream_repo}/commits?path={urllib.parse.quote(rel_path, safe='/')}&per_page=1"
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "goldbach-harvest/0.1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        item = payload[0]
+        author = ((item.get("commit") or {}).get("author") or {})
+        if author.get("name"):
+            return {
+                "name": str(author["name"]),
+                "email": str(author.get("email") or "goldbach-proof-ci[bot]@users.noreply.github.com"),
+                "commit": str(item.get("sha") or ""),
+            }
+    except (OSError, ValueError, KeyError, IndexError, urllib.error.URLError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def _upstream_author(upstream: Path, rel_path: str, upstream_repo: str = "") -> dict[str, str]:
     try:
         out = subprocess.check_output(
             ["git", "-C", str(upstream), "log", "-1", "--format=%an%x00%ae%x00%H", "--", rel_path],
@@ -410,7 +442,7 @@ def _upstream_author(upstream: Path, rel_path: str) -> dict[str, str]:
             return {"name": parts[0], "email": parts[1], "commit": parts[2]}
     except (OSError, subprocess.CalledProcessError):
         pass
-    return {}
+    return _api_upstream_author(rel_path, upstream_repo)
 
 
 def _safe_join(root: Path, rel: str, label: str) -> Path:
@@ -655,7 +687,7 @@ def build_plan(
             grh_imports=grh_imports,
             action=action,
             index_status=index_status,
-            upstream_author=_upstream_author(upstream, file_rel),
+            upstream_author=_upstream_author(upstream, file_rel, config.upstream_repo),
         )
         (shim if needs_shim else ready).append(plan)
 

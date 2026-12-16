@@ -224,7 +224,8 @@ GitHub API server, and onboarding templates.
 - Static audit and hash checks are defence in depth; kernel verification and policy
   enforcement remain the responsibility of the Goldbach platform CI that accepted the proof.
 - The lock file and PR are the audit trail: every file digest, upstream commit and original
-  author is recorded.
+  author is recorded. Commit authors come from the upstream git history, with the GitHub
+  commits API as fallback when the upstream checkout is shallow.
 - Harvest commits are scoped to the lock file and new files under `target_dir`; the tool
   refuses to run on a repository with uncommitted tracked changes.
 
