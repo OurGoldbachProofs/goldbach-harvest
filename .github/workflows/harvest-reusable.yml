@@ -24,10 +24,10 @@ on:
         required: false
         default: main
       verified_index:
-        description: URL or path to verified-imports.json, or "none"
+        description: Override for verified-imports.json URL/path, or "none" (empty uses harvest.toml)
         type: string
         required: false
-        default: https://www.goldbach.tech/verified-imports.json
+        default: ""
       adopt_existing:
         description: Record already-present matching files in the lock file
         type: boolean
@@ -63,7 +63,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: true
 
-      - name: Checkout goldbach-proofs (read-only)
+      - name: Checkout goldbach-proofs (sparse, read-only)
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: ${{ inputs.goldbach_repo }}
@@ -71,10 +71,12 @@ jobs:
           path: .goldbach-upstream
           fetch-depth: 1
           persist-credentials: false
+          sparse-checkout: |
+            research
 
       - name: Harvest verified modules
         id: harvest
-        uses: OurGoldbachProofs/goldbach-harvest@v0.1.0
+        uses: OurGoldbachProofs/goldbach-harvest@v0.1.1
         with:
           config: ${{ inputs.config_path }}
           upstream: .goldbach-upstream

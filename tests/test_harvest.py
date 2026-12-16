@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -11,7 +12,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -29,7 +30,7 @@ from goldbach_harvest.core import (  # noqa: E402
     source_matches,
     strip_lean_comments_and_strings,
 )
-from goldbach_harvest.publish import publish_plan  # noqa: E402
+from goldbach_harvest.publish import PublishError, publish_plan  # noqa: E402
 
 PREFIX = "https://github.com/acme/demo/"
 MAIN_FILE = "lean/Conjectures/Demo/MainThm.lean"
@@ -116,6 +117,12 @@ def make_upstream(root: Path) -> Path:
                 "source": PREFIX + "blob/abc/Locked.lean",
             },
             {
+                "id": "task-contains",
+                "file": "lean/Conjectures/Demo/Contains.lean",
+                "module": "Conjectures.Demo.Contains",
+                "source": "dataset special-token appendix",
+            },
+            {
                 "id": "task-unmatched",
                 "file": "lean/Conjectures/Demo/Other.lean",
                 "module": "Conjectures.Demo.Other",
@@ -151,6 +158,9 @@ def make_upstream(root: Path) -> Path:
     write(upstream / "lean/Conjectures/Demo/ConflictThm.lean", "import Mathlib\n\ntheorem conflict : True := trivial\n")
     write(upstream / "lean/Conjectures/Demo/LockedThm.lean", "import Mathlib\n\ntheorem locked : True := trivial\n")
     write(upstream / "lean/Conjectures/Demo/Other.lean", "import Mathlib\n")
+    write(upstream / "lean/Conjectures/Demo/Contains.lean", "import Mathlib\n\ntheorem contains : True := trivial\n")
+    write(upstream / "lean/Conjectures/Demo/Dynamic.lean", "import Mathlib\n\ntheorem dyn : True := trivial\n")
+    write(upstream / "lean/lean-toolchain", "leanprover/lean4:v4.36.0\n")
     git(upstream, "add", "-A")
     git(
         upstream,
@@ -287,20 +297,24 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(result["branches"]["ready"], "harvest/ready/t1")
         self.assertEqual(result["branches"]["needs_shim"], "harvest/needs-shim/t1")
         self.assertIsNone(result["prs"].get("ready"))
-        remote_ready = git(self.target, "show", "harvest/ready/t1:Harvested/Conjectures/Demo/MainThm.lean")
+        remote_ready = git(self.remote, "show", "harvest/ready/t1:Harvested/Conjectures/Demo/MainThm.lean")
         self.assertIn("theorem main_thm", remote_ready)
-        lock_ready = json.loads(git(self.target, "show", "harvest/ready/t1:Harvested/harvest-lock.json"))
+        lock_ready = json.loads(git(self.remote, "show", "harvest/ready/t1:Harvested/harvest-lock.json"))
         self.assertIn("task-proof", lock_ready["tasks"])
         self.assertIn("Conjectures/Demo/MainThm.lean", lock_ready["tasks"]["task-proof"]["files"])
         self.assertNotIn("task-shim", lock_ready["tasks"])
-        shim_lock = json.loads(git(self.target, "show", "harvest/needs-shim/t1:Harvested/harvest-lock.json"))
+        shim_lock = json.loads(git(self.remote, "show", "harvest/needs-shim/t1:Harvested/harvest-lock.json"))
         self.assertIn("task-shim", shim_lock["tasks"])
         self.assertNotIn("task-proof", shim_lock["tasks"])
-        shim_files = git(self.target, "ls-tree", "-r", "--name-only", "harvest/needs-shim/t1")
+        shim_files = git(self.remote, "ls-tree", "-r", "--name-only", "harvest/needs-shim/t1")
         self.assertIn("Harvested/Conjectures/Demo/ShimThm.lean", shim_files)
         self.assertNotIn("Harvested/Conjectures/Demo/MainThm.lean", shim_files)
-        authors = git(self.target, "log", "--format=%an", "main..harvest/ready/t1").splitlines()
+        authors = git(self.remote, "log", "--format=%an", "main..harvest/ready/t1").splitlines()
         self.assertTrue(authors and all(a == "Original Author" for a in authors))
+        # The main working tree is never modified by publishing.
+        self.assertEqual(git(self.target, "rev-parse", "--abbrev-ref", "HEAD"), "main")
+        self.assertEqual(git(self.target, "status", "--porcelain"), "")
+        self.assertFalse((self.target / "Harvested/Conjectures/Demo/MainThm.lean").exists())
         refs = git(self.remote, "for-each-ref", "--format=%(refname)", "refs/heads")
         self.assertIn("refs/heads/harvest/ready/t1", refs)
         self.assertIn("refs/heads/harvest/needs-shim/t1", refs)
@@ -311,7 +325,7 @@ class CoreTests(unittest.TestCase):
             self.config, self.target, self.lock_path, load_lock(self.lock_path), plan,
             dry_run=False, no_pr=True, run_id="t2",
         )
-        lock_text = git(self.target, "show", "harvest/ready/t2:Harvested/harvest-lock.json")
+        lock_text = git(self.remote, "show", "harvest/ready/t2:Harvested/harvest-lock.json")
         lock_file = self.root / "lock.json"
         lock_file.write_text(lock_text, encoding="utf-8")
         lock = load_lock(lock_file)
@@ -345,6 +359,32 @@ class MockHandler(BaseHTTPRequestHandler):
         if parsed.path == "/repos/acme/demo/issues":
             self._send(200, [{"title": t} for t in state["issues"]])
             return
+        if parsed.path == "/api/v1/tasks":
+            if state.get("api_failures", 0) > 0:
+                state["api_failures"] -= 1
+                self._send(503, {"message": "busy"})
+                return
+            query = parse_qs(parsed.query)
+            tasks = state.get("api_tasks", [])
+            offset = int(query.get("offset", ["0"])[0])
+            limit = int(query.get("limit", ["200"])[0])
+            page = tasks[offset : offset + limit]
+            self._send(200, {"total": len(tasks), "limit": limit, "offset": offset, "tasks": page})
+            return
+        if parsed.path.startswith("/api/v1/tasks/"):
+            task_id = parsed.path.rsplit("/", 1)[-1]
+            for task in state.get("api_tasks", []):
+                if task.get("id") == task_id:
+                    self._send(200, task)
+                    return
+            self._send(404, {"error": "task not found"})
+            return
+        if parsed.path == "/repos/acme/up/commits":
+            self._send(200, [{
+                "sha": "deadbeef",
+                "commit": {"author": {"name": "API Author", "email": "api@example.com"}},
+            }])
+            return
         self._send(404, {"message": "not found"})
 
     def do_POST(self):  # noqa: N802
@@ -362,6 +402,219 @@ class MockHandler(BaseHTTPRequestHandler):
             self._send(201, {"html_url": f"https://example.test/issues/{len(state['issues'])}"})
             return
         self._send(404, {"message": "not found"})
+
+
+class NewFeatureTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.upstream = make_upstream(self.root)
+        self.target, self.remote = make_target(self.root)
+        self.config = load_config(make_config(self.root))
+        self.lock_path = self.target / "Harvested" / "harvest-lock.json"
+        self.state = {"requests": [], "pulls": [], "issues": []}
+        MockHandler.server_state = self.state
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), MockHandler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.api_base = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def _write_config(self, body: str):
+        path = self.root / "custom.toml"
+        write(path, "[harvest]\n" + body)
+        return load_config(path)
+
+    def test_audit_covers_new_escape_patterns(self) -> None:
+        cases = {
+            "bv_decide": "example : True := by bv_decide\n",
+            "Float": "def x : Float := 1.0\n",
+            "backward_option": "set_option backward.isDefEq.respectTransparency false\n",
+            "partial": "partial def loop : Nat := loop\n",
+            "initialize": "initialize foo : IO Unit := pure ()\n",
+            "ofReduceBool": "theorem t : True := Lean.ofReduceBool _\n",
+            "unsafe": "unsafe def bad : Nat := 0\n",
+        }
+        for expected, source in cases.items():
+            self.assertIn(expected, audit_source(source), expected)
+
+    def test_dynamic_api_tasks_batch_manifest_and_retries(self) -> None:
+        dynamic_sha = hashlib.sha256((self.upstream / "lean/Conjectures/Demo/Dynamic.lean").read_bytes()).hexdigest()
+        self.state["api_tasks"] = [
+            {
+                "id": "L-dyn-1",
+                "status": "proved",
+                "source": "https://github.com/other/paper",
+                "verified_proof": {
+                    "module": "Conjectures.Demo.Dynamic",
+                    "entry_file": "lean/Conjectures/Demo/Dynamic.lean",
+                    "entry_sha256": dynamic_sha,
+                },
+            },
+            {
+                "id": "L-dyn-missing",
+                "status": "proved",
+                "verified_proof": {
+                    "module": "Conjectures.Demo.Missing",
+                    "entry_file": "lean/Conjectures/Demo/Missing.lean",
+                },
+            },
+            {
+                "id": "L-other-1",
+                "status": "proved",
+                "verified_proof": {
+                    "module": "Conjectures.Demo.MainThm",
+                    "entry_file": "lean/Conjectures/Demo/MainThm.lean",
+                },
+            },
+        ]
+        self.state["api_failures"] = 2
+        cfg = self._write_config(
+            f'task_id_prefixes = ["L-dyn-"]\n'
+            f'api_base_url = "{self.api_base}"\n'
+            f'target_dir = "Harvested"\n'
+        )
+        with mock.patch.dict(os.environ, {
+            "GOLDBACH_HARVEST_RETRY_BASE": "0.01",
+            "no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1",
+        }):
+            plan = build_plan(cfg, self.target, self.upstream, load_lock(self.lock_path), VerifiedIndex.disabled())
+        self.assertEqual([t.task_id for t in plan.ready], ["L-dyn-1"])
+        self.assertEqual(plan.ready[0].upstream_author["name"], "Original Author")
+        blocked = {b["id"]: b for b in plan.blocked}
+        self.assertEqual(blocked["L-dyn-missing"]["reason"], "proof_missing_from_upstream")
+        api_requests = [r for r in self.state["requests"] if r[1].startswith("/api/v1/tasks")]
+        self.assertEqual(len(api_requests), 3)  # two 503s then success
+
+        write(
+            self.target / "manifest.json",
+            json.dumps({"tasks": [{
+                "id": "L-batch-1",
+                "module": "Conjectures.Demo.Dynamic",
+                "file": "lean/Conjectures/Demo/Dynamic.lean",
+                "source": "paper special-token",
+            }]}),
+        )
+        cfg2 = self._write_config(
+            'source_contains = ["special-token"]\n'
+            'batch_manifest_paths = ["manifest.json"]\n'
+            'target_dir = "Harvested"\n'
+        )
+        plan2 = build_plan(cfg2, self.target, self.upstream, load_lock(self.lock_path), VerifiedIndex.disabled())
+        self.assertEqual([t.task_id for t in plan2.ready], ["L-batch-1", "task-contains"])
+        self.assertEqual(next(t for t in plan2.ready if t.task_id == "L-batch-1").source, "paper special-token")
+
+        self.state["requests"].clear()
+        cfg3 = self._write_config(
+            f'task_ids = ["L-dyn-1", "L-shared-missing"]\n'
+            f'api_base_url = "{self.api_base}"\n'
+            f'target_dir = "Harvested"\n'
+        )
+        plan3 = build_plan(cfg3, self.target, self.upstream, load_lock(self.lock_path), VerifiedIndex.disabled())
+        self.assertEqual([t.task_id for t in plan3.ready], ["L-dyn-1"])
+        single_requests = [r for r in self.state["requests"] if r[1].startswith("/api/v1/tasks/")]
+        self.assertEqual(len(single_requests), 2)
+
+    def test_require_verified_index(self) -> None:
+        strict = dataclasses.replace(self.config, require_verified_index=True)
+        plan = build_plan(strict, self.target, self.upstream, load_lock(self.lock_path), VerifiedIndex.disabled())
+        self.assertEqual(plan.ready, [])
+        self.assertEqual(plan.needs_shim, [])
+        reasons = {b["id"]: b["detail"] for b in plan.blocked}
+        self.assertIn("index unavailable", reasons["task-proof"])
+        digest = lambda rel: hashlib.sha256((self.upstream / rel).read_bytes()).hexdigest()
+        entries = {
+            "Conjectures.Demo.MainThm": digest(MAIN_FILE),
+            "Conjectures.Demo.Helper": digest(HELPER_FILE),
+            "Conjectures.Demo.Problem": digest("lean/Conjectures/Demo/Problem.lean"),
+            "Conjectures.Demo.ShimThm": digest("lean/Conjectures/Demo/ShimThm.lean"),
+        }
+        index = VerifiedIndex.from_json(json.dumps(entries), "test")
+        plan2 = build_plan(strict, self.target, self.upstream, load_lock(self.lock_path), index)
+        self.assertEqual([t.task_id for t in plan2.ready], ["task-problem", "task-proof"])
+        self.assertEqual([t.task_id for t in plan2.needs_shim], ["task-shim"])
+        self.assertEqual(plan2.counts()["verified_files"], 5)
+
+    def test_toolchain_mismatch_warning(self) -> None:
+        write(self.target / "lean-toolchain", "leanprover/lean4:v4.0.0\n")
+        plan = build_plan(self.config, self.target, self.upstream, load_lock(self.lock_path), VerifiedIndex.disabled())
+        self.assertTrue(any("lean-toolchain mismatch" in w for w in plan.warnings), plan.warnings)
+
+    def test_publish_failure_leaves_target_clean(self) -> None:
+        plan = build_plan(self.config, self.target, self.upstream, load_lock(self.lock_path), VerifiedIndex.disabled())
+        git(self.target, "remote", "set-url", "origin", str(self.root / "missing-remote.git"))
+        with self.assertRaises(PublishError):
+            publish_plan(
+                self.config, self.target, self.lock_path, load_lock(self.lock_path), plan,
+                dry_run=False, no_pr=True, run_id="fail1",
+            )
+        self.assertEqual(git(self.target, "rev-parse", "--abbrev-ref", "HEAD"), "main")
+        self.assertEqual(git(self.target, "status", "--porcelain"), "")
+        self.assertFalse((self.target / "Harvested/Conjectures/Demo/MainThm.lean").exists())
+        worktrees = git(self.target, "worktree", "list", "--porcelain")
+        self.assertEqual(worktrees.count("worktree "), 1)
+
+    def test_aggregate_imports_and_conflict(self) -> None:
+        cfg = dataclasses.replace(self.config, aggregate_imports=True)
+        plan = build_plan(cfg, self.target, self.upstream, load_lock(self.lock_path), VerifiedIndex.disabled())
+        publish_plan(
+            cfg, self.target, self.lock_path, load_lock(self.lock_path), plan,
+            dry_run=False, no_pr=True, run_id="agg1",
+        )
+        aggregate = git(self.remote, "show", "harvest/ready/agg1:Harvested.lean")
+        self.assertTrue(aggregate.startswith("-- Generated by goldbach-harvest."))
+        self.assertIn("import Conjectures.Demo.MainThm", aggregate)
+        self.assertIn("import Conjectures.Demo.Problem", aggregate)
+        shim_aggregate = git(self.remote, "show", "harvest/needs-shim/agg1:Harvested.lean")
+        self.assertIn("import Conjectures.Demo.ShimThm", shim_aggregate)
+        self.assertNotIn("import Conjectures.Demo.MainThm", shim_aggregate)
+
+        write(self.target / "Harvested.lean", "-- hand written\n")
+        plan2 = build_plan(cfg, self.target, self.upstream, {"schema_version": 1, "tasks": {}}, VerifiedIndex.disabled())
+        self.assertEqual(plan2.ready, [])
+        self.assertTrue(plan2.blocked and all(b["reason"] == "aggregate_conflict" for b in plan2.blocked))
+
+    def test_shallow_clone_author_uses_api_fallback(self) -> None:
+        up2 = self.root / "up2"
+        init_repo(up2)
+        write(up2 / "research/gaps.json", json.dumps({"gaps": [{
+            "id": "task-shallow",
+            "file": "lean/Conjectures/Demo/Shallow.lean",
+            "module": "Conjectures.Demo.Shallow",
+            "source": "https://github.com/acme/demo/blob/x/Shallow.lean",
+        }]}))
+        write(up2 / "lean/Conjectures/Demo/Shallow.lean", "import Mathlib\n\ntheorem s : True := trivial\n")
+        write(up2 / "lean/lean-toolchain", "leanprover/lean4:v4.36.0\n")
+        git(up2, "add", "-A")
+        git(up2, "commit", "-q", "-m", "add lemma", env={
+            "GIT_AUTHOR_NAME": "Original Author", "GIT_AUTHOR_EMAIL": "orig@example.com",
+        })
+        write(up2 / "README.md", "later\n")
+        git(up2, "add", "README.md")
+        git(up2, "commit", "-q", "-m", "bot merge", env={
+            "GIT_AUTHOR_NAME": "goldbach-proof-ci[bot]",
+            "GIT_AUTHOR_EMAIL": "bot@example.com",
+        })
+        shallow = self.root / "shallow"
+        subprocess.run(
+            ["git", "clone", "-q", "--depth", "1", f"file://{up2}", str(shallow)],
+            check=True, capture_output=True,
+        )
+        self.assertTrue((shallow / ".git/shallow").exists())
+        cfg = dataclasses.replace(self.config, upstream_repo="acme/up")
+        env = {
+            "GITHUB_API_URL": self.api_base,
+            "GH_TOKEN": "dummy",
+            "no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1",
+        }
+        with mock.patch.dict(os.environ, env):
+            plan = build_plan(cfg, self.target, shallow, {"schema_version": 1, "tasks": {}}, VerifiedIndex.disabled())
+        self.assertEqual([t.task_id for t in plan.ready], ["task-shallow"])
+        self.assertEqual(plan.ready[0].upstream_author["name"], "API Author")
 
 
 class PublishAPITests(unittest.TestCase):
@@ -418,8 +671,8 @@ class PublishAPITests(unittest.TestCase):
             self.assertIn("grh_show_term", shim_post["body"])
 
             # Second run on the same base: every task is in an open PR, issue exists.
-            git(self.target, "checkout", "-q", "-B", "main", self.base_sha)
-            git(self.target, "clean", "-qfd")
+            self.assertEqual(git(self.target, "rev-parse", "HEAD"), self.base_sha)
+            self.assertEqual(git(self.target, "status", "--porcelain"), "")
             self.state["requests"].clear()
             plan2 = build_plan(self.config, self.target, self.upstream, load_lock(self.lock_path), VerifiedIndex.disabled())
             result2 = publish_plan(
@@ -443,13 +696,13 @@ class OnboardTests(unittest.TestCase):
         self.assertEqual((b - a) % 60, 30)
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
-            written = onboard.generate(repo, source_prefix=["acme/demo"], cron="7,37 * * * *", ref="v0.1.0")
+            written = onboard.generate(repo, source_prefix=["acme/demo"], cron="7,37 * * * *", ref="v0.1.1")
             self.assertEqual(len(written), 2)
             toml = (repo / "harvest.toml").read_text()
             self.assertIn('"https://github.com/acme/demo"', toml)
             yml = (repo / ".github/workflows/harvest.yml").read_text()
             self.assertIn('cron: "7,37 * * * *"', yml)
-            self.assertIn("harvest-reusable.yml@v0.1.0", yml)
+            self.assertIn("harvest-reusable.yml@v0.1.1", yml)
             with self.assertRaises(HarvestError):
                 onboard.generate(repo, source_prefix=["acme/demo"])
             onboard.generate(repo, source_prefix=["acme/other"], force=True)

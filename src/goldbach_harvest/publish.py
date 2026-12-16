@@ -7,12 +7,21 @@ import json
 import os
 import re
 import subprocess
-import urllib.error
-import urllib.request
+import tempfile
 from pathlib import Path
 from typing import Any
 
-from .core import Config, HarvestError, Plan, TaskPlan, lock_entry, write_lock
+from .core import (
+    AGGREGATE_MARKER,
+    Config,
+    HarvestError,
+    HTTPRequestError,
+    Plan,
+    TaskPlan,
+    lock_entry,
+    request_with_retries,
+    write_lock,
+)
 
 TASK_MARKER = "<!-- goldbach-harvest:task:{} -->"
 
@@ -95,22 +104,25 @@ class GitHubAPI:
         headers = {
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "goldbach-harvest/0.1.0",
         }
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         if data is not None:
             headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=60) as response:
-                payload = response.read().decode("utf-8")
-                return json.loads(payload) if payload.strip() else None
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")
-            raise PublishError(f"GitHub API {method} {path} failed with HTTP {exc.code}: {detail[:500]}") from exc
-        except (OSError, urllib.error.URLError, json.JSONDecodeError) as exc:
+            _, _, raw = request_with_retries(url, method=method, data=data, headers=headers, timeout=60)
+        except HTTPRequestError as exc:
+            if exc.status:
+                raise PublishError(
+                    f"GitHub API {method} {path} failed with HTTP {exc.status}: {exc.body[:500]}"
+                ) from exc
             raise PublishError(f"GitHub API {method} {path} failed: {exc}") from exc
+        if not raw.strip():
+            return None
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise PublishError(f"GitHub API {method} {path} returned invalid JSON: {exc}") from exc
 
     def paginate(self, path: str) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
@@ -171,15 +183,31 @@ def write_task_files(repo_root: Path, task: TaskPlan) -> list[str]:
         if target.exists():
             if not target.is_file() or target.read_bytes() != item.data:
                 raise PublishError(f"refusing to overwrite differing target file: {item.target_rel}")
-            if task.action == "adopt":
-                continue
             continue
-        if task.action == "adopt":
-            raise PublishError(f"adopt target missing: {item.target_rel}")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(item.data)
         written.append(item.target_rel)
     return written
+
+
+def _update_aggregate(repo_root: Path, config: Config, lock_data: dict[str, Any]) -> str | None:
+    if not config.aggregate_imports:
+        return None
+    aggregate_rel = f"{config.target_dir.rstrip('/')}.lean"
+    aggregate_path = repo_root / aggregate_rel
+    modules = sorted(
+        {entry.get("module") for entry in lock_data.get("tasks", {}).values() if isinstance(entry.get("module"), str)}
+    )
+    content = AGGREGATE_MARKER + "\n" + "".join(f"import {module}\n" for module in modules)
+    if aggregate_path.exists():
+        current = aggregate_path.read_text(encoding="utf-8", errors="replace")
+        if not current.startswith(AGGREGATE_MARKER) or current == content:
+            if current.startswith(AGGREGATE_MARKER):
+                return aggregate_rel
+            raise PublishError(f"refusing to overwrite non-generated aggregate file {aggregate_rel}")
+    aggregate_path.parent.mkdir(parents=True, exist_ok=True)
+    aggregate_path.write_text(content, encoding="utf-8")
+    return aggregate_rel
 
 
 def _commit_task(
@@ -198,6 +226,9 @@ def _commit_task(
     except ValueError as exc:
         raise PublishError(f"lock file must live inside the repository: {lock_path}") from exc
     paths = [lock_rel] + [item.target_rel for item in task.files]
+    aggregate_rel = _update_aggregate(repo_root, config, lock_data)
+    if aggregate_rel:
+        paths.append(aggregate_rel)
     _run_git(repo_root, ["add", "--", *dict.fromkeys(paths)])
     staged = _run_git(repo_root, ["diff", "--cached", "--name-only"])
     if not staged:
@@ -302,22 +333,33 @@ def _publish_group(
     if not tasks:
         return {"branch": None, "pr_url": None, "tasks": []}
     branch = _unique_branch(repo_root, f"{branch_prefix}/{run_id}")
-    _run_git(repo_root, ["checkout", "-B", branch, base_sha])
-    lock_state = copy.deepcopy(base_lock)
-    for task in tasks:
-        _commit_task(repo_root, task, lock_state, lock_path, config, upstream_commit)
-    _run_git(repo_root, ["push", "-u", "origin", f"HEAD:refs/heads/{branch}"])
-    pr_url = None
-    if not no_pr:
-        assert api is not None
-        body = _pr_body(tasks, upstream_commit, draft)
-        pr = api.request(
-            "POST",
-            f"/repos/{slug}/pulls",
-            {"title": title, "head": branch, "base": base_branch, "body": body, "draft": draft},
-        )
-        pr_url = (pr or {}).get("html_url")
-    return {"branch": branch, "pr_url": pr_url, "tasks": [t.task_id for t in tasks]}
+    lock_rel = lock_path.resolve().relative_to(repo_root.resolve())
+    with tempfile.TemporaryDirectory(prefix="goldbach-harvest-wt-") as tmp:
+        worktree = Path(tmp) / "worktree"
+        _run_git(repo_root, ["worktree", "add", "--detach", str(worktree), base_sha])
+        try:
+            wt_lock = worktree / lock_rel
+            lock_state = copy.deepcopy(base_lock)
+            for task in tasks:
+                _commit_task(worktree, task, lock_state, wt_lock, config, upstream_commit)
+            _run_git(worktree, ["push", "origin", f"HEAD:refs/heads/{branch}"])
+            pr_url = None
+            if not no_pr:
+                assert api is not None
+                body = _pr_body(tasks, upstream_commit, draft)
+                pr = api.request(
+                    "POST",
+                    f"/repos/{slug}/pulls",
+                    {"title": title, "head": branch, "base": base_branch, "body": body, "draft": draft},
+                )
+                pr_url = (pr or {}).get("html_url")
+            return {"branch": branch, "pr_url": pr_url, "tasks": [t.task_id for t in tasks]}
+        finally:
+            subprocess.run(
+                ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(worktree)],
+                text=True,
+                capture_output=True,
+            )
 
 
 def publish_plan(

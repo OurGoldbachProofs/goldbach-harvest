@@ -4,15 +4,19 @@ Import CI-verified Goldbach proof modules from
 [`CGandGameEngineLearner/goldbach-proofs`](https://github.com/CGandGameEngineLearner/goldbach-proofs)
 into your own Lean proof repository, automatically.
 
-A task publisher configures which `source` URLs belong to their repository. A scheduled
-GitHub Actions workflow checks `goldbach-proofs` `main`, finds tasks whose proof module is
-present (i.e. proved and verified by the platform CI), verifies the transitive import
-closure, and opens a pull request containing those files byte-for-byte. Every task keeps
-its original Git author.
+A task publisher configures which `source` URLs / task IDs / routes / dynamic-API tasks
+belong to their repository. A scheduled GitHub Actions workflow checks `goldbach-proofs`
+`main` (and optionally the platform `/api/v1/tasks` API or local batch manifests), finds
+tasks whose proof module is present (i.e. proved and verified by the platform CI), verifies
+the transitive import closure, and opens a pull request containing those files
+byte-for-byte. Every task keeps its original Git author.
 
 - Zero runtime dependencies: Python 3.11+ standard library only (`tomllib`, `urllib`).
 - Safe by default: never overwrites differing files, never touches open PR duplicates,
-  supports `--dry-run`.
+  supports `--dry-run`; publishing happens in isolated temporary git worktrees so the
+  target checkout is never left dirty on failure.
+- Sparse, blobless upstream checkout in CI (only `research/` is materialized; module blobs
+  are fetched on demand), keeping runs fast on the 100k-file upstream repository.
 - Works in any repository: no platform-side changes are required.
 
 ## Quick start
@@ -48,7 +52,7 @@ repository) and on `workflow_dispatch` (with optional `dry_run` and `adopt_exist
 
 Copy [`templates/harvest.toml`](templates/harvest.toml) and
 [`templates/harvest.yml`](templates/harvest.yml) into the target repository, replacing
-`{{PREFIXES}}`, `{{TARGET_DIR}}`, `{{CRON}}` and `{{REF}}` (`v0.1.0`).
+`{{PREFIXES}}`, `{{TARGET_DIR}}`, `{{CRON}}` and `{{REF}}` (`v0.1.1`).
 
 Required caller permissions (already in the template):
 
@@ -68,7 +72,7 @@ permissions:
 > ```yaml
 > jobs:
 >   harvest:
->     uses: OurGoldbachProofs/goldbach-harvest/.github/workflows/harvest-reusable.yml@v0.1.0
+>     uses: OurGoldbachProofs/goldbach-harvest/.github/workflows/harvest-reusable.yml@v0.1.1
 >     with:
 >       config_path: harvest.toml
 >     secrets:
@@ -87,24 +91,39 @@ target_dir = "Harvested"
 
 | Key | Default | Meaning |
 |---|---|---|
-| `source_prefixes` | required | URLs (`https://github.com/owner/repo[/subpath]`) or `owner/repo` shorthand. A task matches when its `source` URL is the prefix or starts with `prefix/`, `prefix?` or `prefix#`. |
+| `source_prefixes` | `[]` | URLs (`https://github.com/owner/repo[/subpath]`) or `owner/repo` shorthand. Matches when `record.source` is the prefix or starts with `prefix/`, `prefix?` or `prefix#`. |
+| `source_contains` | `[]` | Case-insensitive substrings matched anywhere in `record.source` (for natural-language sources). |
+| `task_id_prefixes` | `[]` | Task ID prefixes (e.g. `L-goldbach-`). |
+| `route_ids` | `[]` | Match records whose `route_id` is in the list. |
+| `task_ids` | `[]` | Optional explicit allow-list; combined with the other selectors as an AND filter. Supply at least one selector (`source_prefixes`, `source_contains`, `task_id_prefixes`, `route_ids` or `task_ids`). |
 | `target_dir` | `Harvested` | Relative directory where modules are mirrored. `lean/Conjectures/...` becomes `<target_dir>/Conjectures/...`. |
-| `task_ids` | `[]` | Optional allow-list of explicit task IDs. |
 | `lock_file` | `<target_dir>/harvest-lock.json` | Ledger of harvested tasks. |
-| `upstream_repo` | `CGandGameEngineLearner/goldbach-proofs` | Reported upstream repository (`--upstream` points at a local checkout in CI). |
+| `upstream_repo` | `CGandGameEngineLearner/goldbach-proofs` | Upstream repository used for commit-author fallback/reporting (`--upstream` points at a local checkout). |
 | `base_branch` | inferred | Base branch for harvest PRs. |
 | `verified_index_url` | `https://www.goldbach.tech/verified-imports.json` | Trusted-imports digest index; use `"none"` to disable. |
+| `require_verified_index` | `false` | If `true`, every closure module must be listed in `verified-imports.json` with a matching digest (index unavailable is an error). |
 | `max_closure` | `64` | Maximum size of the transitive `Conjectures.*` closure. |
+| `api_base_url` | `""` | Optional platform base URL (e.g. `https://www.goldbach.tech`). Enables reading `GET /api/v1/tasks?status=all` for dynamic-desk tasks, including `verified_proof.entry_file` / `entry_sha256`. |
+| `api_desks` | `[]` | Optional desk slugs sent as `desk=` when querying `/api/v1/tasks`. |
+| `batch_manifest_paths` | `[]` | Extra local JSON manifests (task object, list, or `{"tasks": [...]}`) relative to the repository root. |
+| `aggregate_imports` | `false` | If `true`, maintain `<target_dir>.lean` importing every harvested module (refuses to overwrite a file without the generated marker). |
 
 ## What a run does
 
 1. **Scan upstream** — loads `research/gaps.json`, `research/problems.json`, and
-   `research/problems/*/routes/*/tasks/*.json` from `goldbach-proofs` `main`.
-2. **Match ownership** — keeps records whose `source` matches `source_prefixes` and are not
-   already in `harvest-lock.json`.
+   `research/problems/*/routes/*/tasks/*.json` from `goldbach-proofs` `main`, then merges
+   optional `batch_manifest_paths` and (when `api_base_url` is set) paginated
+   `GET /api/v1/tasks?status=all` records (when `task_ids` is set, each ID is fetched
+   directly from `/api/v1/tasks/<id>` instead). Dynamic task records with `verified_proof`
+   are normalized via `verified_proof.entry_file` / `module` / `entry_sha256`.
+2. **Match ownership** — keeps records matching any configured selector and not already in
+   `harvest-lock.json`.
 3. **Classify**:
    - module file exists on `main` → **proved** → harvest candidate;
-   - file missing and the record carries a `refutation` → **refuted** → alert Issue;
+   - file missing and the record carries a `refutation` (or `status == "refuted"`) →
+     **refuted** → alert Issue;
+   - file missing while marked `status == "proved"` / `resolved` or carrying
+     `verified_proof` → blocked as `proof_missing_from_upstream`;
    - otherwise **open** → ignored.
 4. **Resolve closure** — parses `import` lines (after stripping Lean comments/strings),
    follows every `Conjectures.*` import transitively, allows `Mathlib.*`, and rejects any
@@ -112,24 +131,32 @@ target_dir = "Harvested"
 5. **Verify**
    - every file exists in the upstream checkout under `lean/Conjectures/...` and its
      module name matches its path;
-   - static audit rejects `sorry`, `admit`, `axiom`, `native_decide`, `implemented_by`,
-     `@[extern]`, `sorryAx`, `unsafe` declarations outside comments/strings;
+   - static audit rejects `sorry`, `admit`, `axiom`, `native_decide`, `bv_decide`,
+     `implemented_by`, `@[extern]`, `sorryAx`, `Lean.ofReduceBool`, `Float`, `set_option
+     backward.*`, `partial def`, `initialize`, and `unsafe` outside comments/strings;
    - when a module is listed in `verified-imports.json`, its sha256 must match the index
-     digest (unlisted modules are allowed — the trusted index does not list every module
-     on `main`; a missing index degrades to a warning);
+     digest; unlisted modules are allowed by default (a missing index degrades to a
+     warning). Set `require_verified_index = true` to require every module to be listed;
+   - dynamic records also check `verified_proof.entry_sha256` when present;
    - target tree: matching existing files are kept; differing files or symlinks block the
-     task (`target_conflict`). Nothing is ever overwritten.
+     task (`target_conflict`). Nothing is ever overwritten;
+   - if both the target repository (`lean-toolchain` at root) and upstream
+     (`lean/lean-toolchain`) declare a toolchain and they differ, the report includes a
+     warning.
 6. **Publish** (skipped with `--dry-run`):
    - **ready** modules → branch `harvest/ready/<run-id>`, one commit per task using the
-     upstream file's Git author as commit author, then a non-draft PR;
+     upstream file's original Git author as commit author, then a non-draft PR;
    - modules importing the GRH baseline (`Main`, `Statements`, `Lib.*`, `New.*`) →
      branch `harvest/needs-shim/<run-id>` and a **draft** PR (the target repository still
      needs the `grh_show_term` Lean library);
    - **refuted** tasks → one Issue `[goldbach-harvest] refuted: <task-id>`; existing
      issues and open PRs are de-duplicated.
 
-Each task commit updates `harvest-lock.json` in the same PR, so a merged PR is never
-proposed again. If a PR is closed without merging, the next run proposes it again.
+Each task commit updates `harvest-lock.json` (and `<target_dir>.lean` when
+`aggregate_imports = true`) in the same PR, so a merged PR is never proposed again. If a
+PR is closed without merging, the next run proposes it again. Branches are built and
+pushed in a temporary detached `git worktree` per group, so a failed push or API call
+never leaves the target checkout dirty or switches its branch.
 
 ### Lock file
 
@@ -162,8 +189,10 @@ reported as blocked (`target_exists`) until adopted.
 ## Local usage
 
 ```bash
-# clone/checkout upstream somewhere read-only
-git clone --depth 1 https://github.com/CGandGameEngineLearner/goldbach-proofs /tmp/goldbach-proofs
+# clone/checkout upstream somewhere read-only (sparse checkout is enough)
+git clone --depth 1 --filter=blob:none --sparse \
+  https://github.com/CGandGameEngineLearner/goldbach-proofs /tmp/goldbach-proofs
+git -C /tmp/goldbach-proofs sparse-checkout set research
 
 # verify without changing anything
 PYTHONPATH=src python3 -m goldbach_harvest run \
@@ -183,10 +212,13 @@ Exit codes: `0` success (blocked tasks are reported), `1` configuration/upstream
 
 `.github/workflows/harvest-reusable.yml` is a `workflow_call` workflow pinned by tag or
 commit SHA. Third-party actions inside it (`actions/checkout`) are pinned to a full commit
-SHA. The action [`action.yml`](action.yml) wraps the CLI and can also be used as a step:
+SHA. The upstream checkout is sparse (`research/` only, `blob:none`) and module blobs are
+fetched on demand via `git show`; this keeps runs fast on the ~100k-file upstream. Commit
+authors fall back to the GitHub commits API when the upstream clone is shallow.
+The action [`action.yml`](action.yml) wraps the CLI and can also be used as a step:
 
 ```yaml
-- uses: OurGoldbachProofs/goldbach-harvest@v0.1.0
+- uses: OurGoldbachProofs/goldbach-harvest@v0.1.1
   with:
     config: harvest.toml
     upstream: .goldbach-upstream
@@ -194,6 +226,8 @@ SHA. The action [`action.yml`](action.yml) wraps the CLI and can also be used as
   env:
     GH_TOKEN: ${{ github.token }}
 ```
+
+Leaving `verified-index` empty uses `verified_index_url` from `harvest.toml`.
 
 ### `onboard` subcommands
 
@@ -212,17 +246,21 @@ python3 -m unittest discover -s tests -v
 python3 -m compileall -q src tests
 ```
 
-Tests cover configuration validation, source matching, comment/string stripping, static
-audit, closure resolution, verification-index mismatch, target conflicts, adoption, branch
-and lock generation, commit authorship, PR/issue creation and de-duplication against a mock
-GitHub API server, and onboarding templates.
+Tests cover configuration validation, selectors, comment/string stripping, the extended
+static audit, closure resolution, strict/optional verified-index checks, dynamic API and
+batch-manifest records, HTTP retry/backoff, target conflicts, adoption, worktree-isolated
+publishing with failure rollback, lock/aggregate generation, shallow-clone commit-author
+fallback, toolchain warnings, PR/issue creation and de-duplication against a mock GitHub
+API server, and onboarding templates. Run `python3 -m unittest discover -s tests -v`
+(16 tests).
 
 ## Security notes
 
 - Only files present on the public `goldbach-proofs` `main` branch are harvested. Private
   or unverified proofs are never copied.
 - Static audit and hash checks are defence in depth; kernel verification and policy
-  enforcement remain the responsibility of the Goldbach platform CI that accepted the proof.
+  enforcement remain the responsibility of the Goldbach platform CI that accepted the
+  proof. `require_verified_index = true` gives an opt-in stricter digest policy.
 - The lock file and PR are the audit trail: every file digest, upstream commit and original
   author is recorded. Commit authors come from the upstream git history, with the GitHub
   commits API as fallback when the upstream checkout is shallow.
@@ -231,4 +269,4 @@ GitHub API server, and onboarding templates.
 
 ## Version
 
-`v0.1.0` — MIT License.
+`v0.1.1` — MIT License.

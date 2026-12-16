@@ -93,6 +93,11 @@ def _step_summary(report: dict[str, Any]) -> str:
         for item in report["refuted"]:
             lines.append(f"- `{item.get('id')}` — `{item.get('module')}`")
         lines.append("")
+    if report.get("warnings"):
+        lines += ["### warnings", ""]
+        for warning in report["warnings"]:
+            lines.append(f"- {warning}")
+        lines.append("")
     publish = report.get("publish") or {}
     for key in ("ready", "needs_shim"):
         url = (publish.get("prs") or {}).get(key)
@@ -171,6 +176,7 @@ def command_run(args: argparse.Namespace) -> int:
             run_id=args.run_id or _run_id(),
         )
     plan_report = plan.to_report()
+    plan_warnings = plan_report.pop("warnings", [])
     report: dict[str, Any] = {
         "ok": True,
         "dry_run": bool(args.dry_run),
@@ -180,7 +186,7 @@ def command_run(args: argparse.Namespace) -> int:
             "available": index.entries is not None,
             "error": index.error,
         },
-        "warnings": warnings,
+        "warnings": warnings + list(plan_warnings),
         **plan_report,
     }
     if publish_result is not None:
@@ -282,7 +288,7 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--source-prefix", action="append", required=True, help="source URL or owner/repo (repeatable)")
     gen.add_argument("--target-dir", default="Harvested")
     gen.add_argument("--cron", default="", help="cron schedule (default: staggered from repository path)")
-    gen.add_argument("--ref", default="v0.1.0", help="goldbach-harvest reusable workflow ref")
+    gen.add_argument("--ref", default="v0.1.1", help="goldbach-harvest reusable workflow ref")
     gen.add_argument("--force", action="store_true")
     gen.set_defaults(func=command_onboard)
 
@@ -291,7 +297,7 @@ def build_parser() -> argparse.ArgumentParser:
     app.add_argument("--source-prefix", action="append", required=True)
     app.add_argument("--target-dir", default="Harvested")
     app.add_argument("--cron", default="")
-    app.add_argument("--ref", default="v0.1.0")
+    app.add_argument("--ref", default="v0.1.1")
     app.add_argument("--branch", default="harvest/onboard")
     app.add_argument("--token", default="")
     app.add_argument("--title", default="Add goldbach-harvest workflow")

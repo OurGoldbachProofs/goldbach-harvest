@@ -18,9 +18,9 @@ inputs:
     required: false
     default: "false"
   verified-index:
-    description: URL or path to verified-imports.json, or "none"
+    description: Override for verified-imports.json URL/path, or "none" (empty uses harvest.toml)
     required: false
-    default: "https://www.goldbach.tech/verified-imports.json"
+    default: ""
 outputs:
   summary:
     description: One-line harvest counts

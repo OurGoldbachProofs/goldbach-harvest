@@ -6,10 +6,22 @@ source_prefixes = [
 ]
 target_dir = "{{TARGET_DIR}}"
 
+# Optional ownership filters (any one selector enables matching):
+# source_contains = ["my-proof"]       # substrings matched against record.source
+# task_id_prefixes = ["L-goldbach-"]   # task ID prefixes
+# route_ids = ["my-route"]             # route_id values
+# task_ids = []                        # explicit task ID allow-list
+
+# Optional dynamic platform tasks (origin=dynamic) and local batch manifests:
+# api_base_url = "https://www.goldbach.tech"
+# api_desks = ["goldbach"]
+# batch_manifest_paths = ["harvest-manifest.json"]
+
 # Optional settings:
-# task_ids = []                    # restrict to explicit task IDs
 # lock_file = "Harvested/harvest-lock.json"
 # upstream_repo = "CGandGameEngineLearner/goldbach-proofs"
 # base_branch = "main"
 # max_closure = 64
+# require_verified_index = false
+# aggregate_imports = false          # also generate <target_dir>.lean importing harvested modules
 # verified_index_url = "https://www.goldbach.tech/verified-imports.json"

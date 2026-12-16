@@ -14,7 +14,7 @@ from .core import HarvestError, normalize_source_prefix
 from .publish import GitHubAPI, PublishError
 
 TEMPLATES = Path(__file__).resolve().parents[2] / "templates"
-DEFAULT_REUSABLE_REF = "v0.1.0"
+DEFAULT_REUSABLE_REF = "v0.1.1"
 
 
 def _token(explicit: str = "") -> str:
@@ -95,6 +95,31 @@ def _contents_exists(api: GitHubAPI, slug: str, path: str, ref: str) -> bool:
         raise
 
 
+
+def _repo_has_harvest_files(api: GitHubAPI, slug: str, branch: str) -> tuple[bool, bool]:
+    """Use one recursive tree request; fall back to contents reads when truncated."""
+    branch_q = urllib.parse.quote(branch, safe="")
+    try:
+        tree = api.request("GET", f"/repos/{slug}/git/trees/{branch_q}?recursive=1")
+    except PublishError as exc:
+        if "HTTP 404" not in str(exc) and "HTTP 409" not in str(exc):
+            raise
+        tree = None
+    paths = {
+        str(item.get("path"))
+        for item in ((tree or {}).get("tree") or [])
+        if isinstance(item, dict) and item.get("type") == "blob"
+    }
+    has_config = "harvest.toml" in paths
+    has_workflow = ".github/workflows/harvest.yml" in paths
+    truncated = bool((tree or {}).get("truncated"))
+    if tree is None or (truncated and not has_config):
+        has_config = _contents_exists(api, slug, "harvest.toml", branch)
+    if tree is None or (truncated and not has_workflow):
+        has_workflow = _contents_exists(api, slug, ".github/workflows/harvest.yml", branch)
+    return has_config, has_workflow
+
+
 def inventory(org: str, *, upstream: Path | None = None, token: str = "") -> dict[str, Any]:
     api = GitHubAPI(_token(token))
     repos = api.paginate(f"/orgs/{org}/repos?type=all")
@@ -132,8 +157,7 @@ def inventory(org: str, *, upstream: Path | None = None, token: str = "") -> dic
             continue
         slug = f"{org}/{name}"
         branch = repo.get("default_branch") or "main"
-        has_config = _contents_exists(api, slug, "harvest.toml", branch)
-        has_workflow = _contents_exists(api, slug, ".github/workflows/harvest.yml", branch)
+        has_config, has_workflow = _repo_has_harvest_files(api, slug, branch)
         info = sources.get(f"{org}/{name}".lower(), {})
         rows.append(
             {
