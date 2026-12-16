@@ -47,12 +47,14 @@ GH_TOKEN=... python3 src/run_harvest.py onboard apply \
 
 Commit the two generated files. The workflow runs twice an hour (minute offset staggered per
 repository) and on `workflow_dispatch` (with optional `dry_run` and `adopt_existing` inputs).
+A `concurrency` group serializes runs in each repository so overlapping schedules cannot
+open duplicate PRs.
 
 ### Option B — copy the templates
 
 Copy [`templates/harvest.toml`](templates/harvest.toml) and
 [`templates/harvest.yml`](templates/harvest.yml) into the target repository, replacing
-`{{PREFIXES}}`, `{{TARGET_DIR}}`, `{{CRON}}` and `{{REF}}` (`v0.1.1`).
+`{{PREFIXES}}`, `{{TARGET_DIR}}`, `{{CRON}}` and `{{REF}}` (`v0.1.2`).
 
 Required caller permissions (already in the template):
 
@@ -72,7 +74,7 @@ permissions:
 > ```yaml
 > jobs:
 >   harvest:
->     uses: OurGoldbachProofs/goldbach-harvest/.github/workflows/harvest-reusable.yml@v0.1.1
+>     uses: OurGoldbachProofs/goldbach-harvest/.github/workflows/harvest-reusable.yml@v0.1.2
 >     with:
 >       config_path: harvest.toml
 >     secrets:
@@ -218,7 +220,7 @@ authors fall back to the GitHub commits API when the upstream clone is shallow.
 The action [`action.yml`](action.yml) wraps the CLI and can also be used as a step:
 
 ```yaml
-- uses: OurGoldbachProofs/goldbach-harvest@v0.1.1
+- uses: OurGoldbachProofs/goldbach-harvest@v0.1.2
   with:
     config: harvest.toml
     upstream: .goldbach-upstream
@@ -239,6 +241,18 @@ Leaving `verified-index` empty uses `verified_index_url` from `harvest.toml`.
 - `onboard apply --repo owner/name --source-prefix URL` — opens an onboarding PR on GitHub
   (`--dry-run` validates without writing).
 
+### Integration dry-run
+
+`.github/workflows/integration.yml` is a manual (`workflow_dispatch`) smoke test that calls
+the reusable workflow with `dry_run: true` against `.github/harvest-selftest.toml`
+(the Visio-Vanitas source prefixes) and the real upstream + `verified-imports.json`. It
+exercises the sparse checkout, digest index download (gzip-aware), closure resolution,
+audit and author-API path without writing anything:
+
+```bash
+gh workflow run integration.yml -R OurGoldbachProofs/goldbach-harvest
+```
+
 ## Development
 
 ```bash
@@ -251,8 +265,8 @@ static audit, closure resolution, strict/optional verified-index checks, dynamic
 batch-manifest records, HTTP retry/backoff, target conflicts, adoption, worktree-isolated
 publishing with failure rollback, lock/aggregate generation, shallow-clone commit-author
 fallback, toolchain warnings, PR/issue creation and de-duplication against a mock GitHub
-API server, and onboarding templates. Run `python3 -m unittest discover -s tests -v`
-(16 tests).
+API server, lock-file validation, gzip index decoding, and onboarding templates. Run
+`python3 -m unittest discover -s tests -v` (17 tests).
 
 ## Security notes
 
@@ -269,4 +283,4 @@ API server, and onboarding templates. Run `python3 -m unittest discover -s tests
 
 ## Version
 
-`v0.1.1` — MIT License.
+`v0.1.2` — MIT License.

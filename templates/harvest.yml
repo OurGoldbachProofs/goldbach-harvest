@@ -21,6 +21,10 @@ permissions:
   pull-requests: write
   issues: write
 
+concurrency:
+  group: goldbach-harvest
+  cancel-in-progress: false
+
 jobs:
   harvest:
     uses: OurGoldbachProofs/goldbach-harvest/.github/workflows/harvest-reusable.yml@{{REF}}

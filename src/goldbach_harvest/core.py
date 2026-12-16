@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as _dt
+import gzip
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -75,7 +77,7 @@ def request_with_retries(
     retries: int = 3,
 ) -> tuple[int, dict[str, str], bytes]:
     """Perform an HTTP request with exponential backoff and Retry-After support."""
-    request_headers = {"User-Agent": "goldbach-harvest/0.1.1"}
+    request_headers = {"User-Agent": "goldbach-harvest/0.1.2"}
     if headers:
         request_headers.update(headers)
     last_error: HTTPRequestError | None = None
@@ -94,7 +96,7 @@ def request_with_retries(
                 time.sleep(_retry_after_seconds(retry_after, attempt))
                 continue
             raise last_error
-        except (OSError, urllib.error.URLError, TimeoutError) as exc:
+        except (OSError, urllib.error.URLError, TimeoutError, http.client.HTTPException) as exc:
             last_error = HTTPRequestError(0, f"network error: {exc}")
             if attempt < retries:
                 time.sleep(_retry_base() * (2**attempt))
@@ -293,6 +295,19 @@ def load_lock(path: Path) -> dict[str, Any]:
         raise HarvestError(f"unsupported lock schema_version in {path}")
     data.setdefault("schema_version", 1)
     data.setdefault("tasks", {})
+    for task_id, entry in data["tasks"].items():
+        if not isinstance(task_id, str) or not TASK_ID_RE.fullmatch(task_id) or not isinstance(entry, dict):
+            raise HarvestError(f"invalid lock entry for {task_id!r} in {path}")
+        if "module" in entry and not isinstance(entry["module"], str):
+            raise HarvestError(f"invalid lock module for {task_id!r} in {path}")
+        files = entry.get("files", {})
+        if not isinstance(files, dict) or not all(
+            isinstance(key, str)
+            and isinstance(value, str)
+            and re.fullmatch(r"[0-9a-f]{64}", value)
+            for key, value in files.items()
+        ):
+            raise HarvestError(f"invalid lock files map for {task_id!r} in {path}")
     return data
 
 
@@ -671,9 +686,18 @@ def load_verified_index(spec: str, *, timeout: int = 60) -> VerifiedIndex:
         return VerifiedIndex.disabled()
     if value.startswith(("http://", "https://")):
         try:
-            _, _, raw = request_with_retries(value, timeout=timeout)
+            _, headers, raw = request_with_retries(
+                value, headers={"Accept-Encoding": "gzip"}, timeout=timeout
+            )
+            encoding = ""
+            for key, header_value in headers.items():
+                if key.lower() == "content-encoding":
+                    encoding = header_value.lower()
+                    break
+            if encoding == "gzip":
+                raw = gzip.decompress(raw)
             return VerifiedIndex.from_json(raw.decode("utf-8"), value)
-        except (HarvestError, UnicodeDecodeError, ValueError) as exc:
+        except (HarvestError, UnicodeDecodeError, ValueError, OSError) as exc:
             return VerifiedIndex(entries=None, source=value, error=str(exc))
     path = Path(value)
     try:

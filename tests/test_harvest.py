@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import gzip
 import hashlib
 import json
 import os
@@ -20,6 +21,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from goldbach_harvest import onboard  # noqa: E402
 from goldbach_harvest.core import (  # noqa: E402
     HarvestError,
+    load_lock as core_load_lock,
     VerifiedIndex,
     audit_source,
     build_plan,
@@ -379,6 +381,16 @@ class MockHandler(BaseHTTPRequestHandler):
                     return
             self._send(404, {"error": "task not found"})
             return
+        if parsed.path == "/verified-imports.json":
+            state["requests"].append(("GET", parsed.path, None))
+            payload = gzip.compress(json.dumps(state.get("verified_index", {})).encode("utf-8"))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if parsed.path == "/repos/acme/up/commits":
             self._send(200, [{
                 "sha": "deadbeef",
@@ -557,6 +569,23 @@ class NewFeatureTests(unittest.TestCase):
         self.assertFalse((self.target / "Harvested/Conjectures/Demo/MainThm.lean").exists())
         worktrees = git(self.target, "worktree", "list", "--porcelain")
         self.assertEqual(worktrees.count("worktree "), 1)
+
+    def test_gzip_verified_index_and_lock_validation(self) -> None:
+        self.state["verified_index"] = {"Conjectures.Demo.Dynamic": "a" * 64}
+        with mock.patch.dict(os.environ, {
+            "no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1",
+            "GOLDBACH_HARVEST_RETRY_BASE": "0.01",
+        }):
+            index = load_verified_index(f"{self.api_base}/verified-imports.json")
+        self.assertEqual(index.error, "")
+        self.assertEqual(index.entries, {"Conjectures.Demo.Dynamic": "a" * 64})
+        bad = self.root / "bad-lock.json"
+        write(bad, json.dumps({"schema_version": 1, "tasks": {"task-x": {"module": "Conjectures.X", "files": {"a.lean": "not-a-sha"}}}}))
+        with self.assertRaises(HarvestError):
+            core_load_lock(bad)
+        write(bad, json.dumps({"schema_version": 2, "tasks": {}}))
+        with self.assertRaises(HarvestError):
+            core_load_lock(bad)
 
     def test_aggregate_imports_and_conflict(self) -> None:
         cfg = dataclasses.replace(self.config, aggregate_imports=True)

@@ -1,0 +1,8 @@
+# Read-only integration fixture for the manual "integration (dry-run)" workflow.
+[harvest]
+source_prefixes = [
+  "https://github.com/Visio-Vanitas/buchstab-switching/",
+  "https://github.com/Visio-Vanitas/goldbach-sieve-parity-toolkit/",
+  "https://github.com/Visio-Vanitas/neg-moments-grh/",
+]
+target_dir = "Harvested"
