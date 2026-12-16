@@ -19,16 +19,17 @@ its original Git author.
 
 ### Option A — onboard an existing repository
 
-From a checkout of the target repository:
+Run these commands from a checkout of `goldbach-harvest` (or add its `src/` directory to
+`PYTHONPATH`); `--repo-path` points at the target repository.
 
 ```bash
 # inspect org repositories (optional; needs a token for private repos / higher API limits)
 GH_TOKEN=... python3 src/run_harvest.py onboard inventory \
   --org OurGoldbachProofs --json
 
-# write harvest.toml and .github/workflows/harvest.yml
+# write harvest.toml and .github/workflows/harvest.yml into the target repository
 python3 src/run_harvest.py onboard generate \
-  --repo-path . \
+  --repo-path /path/to/target-repo \
   --source-prefix https://github.com/Visio-Vanitas/buchstab-switching
 ```
 
