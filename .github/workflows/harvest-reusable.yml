@@ -76,7 +76,7 @@ jobs:
 
       - name: Harvest verified modules
         id: harvest
-        uses: OurGoldbachProofs/goldbach-harvest@v0.2.0
+        uses: OurGoldbachProofs/goldbach-harvest@v0.2.1
         with:
           config: ${{ inputs.config_path }}
           upstream: .goldbach-upstream

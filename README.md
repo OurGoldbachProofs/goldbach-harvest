@@ -54,7 +54,7 @@ open duplicate PRs.
 
 Copy [`templates/harvest.toml`](templates/harvest.toml) and
 [`templates/harvest.yml`](templates/harvest.yml) into the target repository, replacing
-`{{PREFIXES}}`, `{{TARGET_DIR}}`, `{{CRON}}` and `{{REF}}` (`v0.2.0`).
+`{{PREFIXES}}`, `{{TARGET_DIR}}`, `{{CRON}}` and `{{REF}}` (`v0.2.1`).
 
 Required caller permissions (already in the template):
 
@@ -74,7 +74,7 @@ permissions:
 > ```yaml
 > jobs:
 >   harvest:
->     uses: OurGoldbachProofs/goldbach-harvest/.github/workflows/harvest-reusable.yml@v0.2.0
+>     uses: OurGoldbachProofs/goldbach-harvest/.github/workflows/harvest-reusable.yml@v0.2.1
 >     with:
 >       config_path: harvest.toml
 >     secrets:
@@ -230,6 +230,37 @@ Useful flags: `--adopt-existing`, `--no-pr` (push branches only), `--run-id`, `-
 `--fail-on-blocked`. The script also writes `GITHUB_OUTPUT` (`summary`, `pr_ready`,
 `pr_needs_shim`, `blocked`) and `GITHUB_STEP_SUMMARY` when those variables are set.
 
+### Materialize locally (`--local-only`)
+
+When you want the verified files in a plain directory without Git commits, branches or
+GitHub API writes (no remote or token required), add `--local-only` to `run`:
+
+```bash
+PYTHONPATH=src python3 -m goldbach_harvest run \
+  --config harvest.toml \
+  --repo-root /path/to/plain-output-dir \
+  --upstream /tmp/goldbach-proofs \
+  --verified-index none \
+  --local-only --json > harvest_report.json
+```
+
+`--local-only` materializes the same ready and needs-shim tasks as normal publishing:
+
+- writes files byte-for-byte under `<target_dir>/Conjectures/...` (existing differing files
+  still block the task; never overwritten);
+- writes per-task locks `<target_dir>/.locks/<task-id>.json` (schema v2);
+- updates `<target_dir>.lean` with ready modules only when `aggregate_imports = true`;
+- performs zero git commands, pushes, PR/Issue API calls;
+- returns `publish.mode = "local_only"`, `tasks`, `written_files`, `lock_files`,
+  `aggregate_file` in the JSON report (and a compact summary in human output).
+- Refuted tasks still appear in the report's top-level `refuted` list, but local-only mode
+  does not open Issues; use normal publish mode for alerts.
+- Re-running against the same directory is idempotent: written locks mark tasks as
+  `locked`, so nothing is rewritten unless upstream/lock state changes.
+
+A real run using `api_base_url = "https://www.goldbach.tech"` + `task_ids` (dynamic tasks,
+natural-language sources) harvested 4 tasks / 9 files with 9/9 hashes verified in this mode.
+
 Exit codes: `0` success (blocked tasks are reported), `1` configuration/upstream/API error,
 `2` blocked tasks with `--fail-on-blocked`.
 
@@ -243,7 +274,7 @@ authors fall back to the GitHub commits API when the upstream clone is shallow.
 The action [`action.yml`](action.yml) wraps the CLI and can also be used as a step:
 
 ```yaml
-- uses: OurGoldbachProofs/goldbach-harvest@v0.2.0
+- uses: OurGoldbachProofs/goldbach-harvest@v0.2.1
   with:
     config: harvest.toml
     upstream: .goldbach-upstream
@@ -307,4 +338,4 @@ onboarding templates. Run `python3 -m unittest discover -s tests -v` (20 tests).
 
 ## Version
 
-`v0.2.0` — MIT License.
+`v0.2.1` — MIT License.

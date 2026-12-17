@@ -56,6 +56,15 @@ def _print_human(report: dict[str, Any]) -> None:
     for warning in warnings:
         print(f"  [warn] {warning}", file=sys.stderr)
     publish = report.get("publish") or {}
+    if publish.get("mode") == "local_only":
+        print(
+            f"  local-only: {len(publish.get('tasks', []))} task(s), "
+            f"{len(publish.get('written_files', []))} file(s) written"
+        )
+        for lock_file in publish.get("lock_files", []):
+            print(f"  lock: {lock_file}")
+        if publish.get("aggregate_file"):
+            print(f"  aggregate: {publish['aggregate_file']}")
     for key in ("ready", "needs_shim"):
         urls = (publish.get("pr_urls") or {}).get(key) or []
         if urls:
@@ -112,6 +121,16 @@ def _step_summary(report: dict[str, Any]) -> str:
             lines.append(f"- {warning}")
         lines.append("")
     publish = report.get("publish") or {}
+    if publish.get("mode") == "local_only":
+        lines += [
+            f"- local-only: {len(publish.get('tasks', []))} task(s), "
+            f"{len(publish.get('written_files', []))} file(s) written",
+        ]
+        for lock_file in publish.get("lock_files", []):
+            lines.append(f"- lock: `{lock_file}`")
+        if publish.get("aggregate_file"):
+            lines.append(f"- aggregate: `{publish['aggregate_file']}`")
+        lines.append("")
     for key in ("ready", "needs_shim"):
         urls = (publish.get("pr_urls") or {}).get(key) or []
         if urls:
@@ -320,7 +339,7 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--source-prefix", action="append", required=True, help="source URL or owner/repo (repeatable)")
     gen.add_argument("--target-dir", default="Harvested")
     gen.add_argument("--cron", default="", help="cron schedule (default: staggered from repository path)")
-    gen.add_argument("--ref", default="v0.2.0", help="goldbach-harvest reusable workflow ref")
+    gen.add_argument("--ref", default="v0.2.1", help="goldbach-harvest reusable workflow ref")
     gen.add_argument("--force", action="store_true")
     gen.set_defaults(func=command_onboard)
 
@@ -329,7 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
     app.add_argument("--source-prefix", action="append", required=True)
     app.add_argument("--target-dir", default="Harvested")
     app.add_argument("--cron", default="")
-    app.add_argument("--ref", default="v0.2.0")
+    app.add_argument("--ref", default="v0.2.1")
     app.add_argument("--branch", default="harvest/onboard")
     app.add_argument("--token", default="")
     app.add_argument("--title", default="Add goldbach-harvest workflow")
