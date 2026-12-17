@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "goldbach-harvest"
-version = "0.2.1"
+version = "0.2.2"
 description = "Harvest CI-verified Goldbach proof modules into a proof repository"
 readme = "README.md"
 license = { text = "MIT" }

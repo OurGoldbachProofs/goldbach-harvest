@@ -266,6 +266,32 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(shim.grh_imports, ["Main"])
         self.assertNotIn("task-unmatched", [t.task_id for t in plan.ready + plan.needs_shim])
 
+    def test_focus_task_id_filters_candidates(self) -> None:
+        plan = build_plan(
+            self.config, self.target, self.upstream, load_lock(self.lock_path),
+            VerifiedIndex.disabled(), focus_task_ids=("task-proof",),
+        )
+        self.assertEqual([t.task_id for t in plan.ready], ["task-proof"])
+        self.assertEqual(plan.needs_shim, [])
+        self.assertEqual(plan.counts()["candidates"], 1)
+        shim_plan = build_plan(
+            self.config, self.target, self.upstream, load_lock(self.lock_path),
+            VerifiedIndex.disabled(), focus_task_ids=("task-shim",),
+        )
+        self.assertEqual([t.task_id for t in shim_plan.needs_shim], ["task-shim"])
+        self.assertEqual(shim_plan.ready, [])
+        missing = build_plan(
+            self.config, self.target, self.upstream, load_lock(self.lock_path),
+            VerifiedIndex.disabled(), focus_task_ids=("task-does-not-exist",),
+        )
+        self.assertEqual(missing.ready, [])
+        self.assertTrue(any("focus task id(s) not found" in w for w in missing.warnings), missing.warnings)
+        with self.assertRaises(HarvestError):
+            build_plan(
+                self.config, self.target, self.upstream, load_lock(self.lock_path),
+                VerifiedIndex.disabled(), focus_task_ids=("bad id!",),
+            )
+
     def test_verified_index_mismatch_and_match(self) -> None:
         digest = hashlib.sha256((self.upstream / MAIN_FILE).read_bytes()).hexdigest()
         index = VerifiedIndex.from_json(json.dumps({"Conjectures.Demo.MainThm": digest}), "test")
@@ -909,13 +935,16 @@ class OnboardTests(unittest.TestCase):
         self.assertEqual((b - a) % 60, 30)
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
-            written = onboard.generate(repo, source_prefix=["acme/demo"], cron="7,37 * * * *", ref="v0.1.1")
+            written = onboard.generate(repo, source_prefix=["acme/demo"], cron="7,37 * * * *", ref="v0.2.2")
             self.assertEqual(len(written), 2)
             toml = (repo / "harvest.toml").read_text()
             self.assertIn('"https://github.com/acme/demo"', toml)
             yml = (repo / ".github/workflows/harvest.yml").read_text()
             self.assertIn('cron: "7,37 * * * *"', yml)
-            self.assertIn("harvest-reusable.yml@v0.1.1", yml)
+            self.assertIn("harvest-reusable.yml@v0.2.2", yml)
+            self.assertIn("repository_dispatch:", yml)
+            self.assertIn("goldbach-proof-proved", yml)
+            self.assertIn("focus_task_ids: ${{ github.event.client_payload.task_id", yml)
             with self.assertRaises(HarvestError):
                 onboard.generate(repo, source_prefix=["acme/demo"])
             onboard.generate(repo, source_prefix=["acme/other"], force=True)

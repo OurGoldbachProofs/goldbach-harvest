@@ -15,6 +15,15 @@ on:
         type: boolean
         required: false
         default: false
+      focus_task_ids:
+        description: "Optional comma-separated task IDs to focus (empty = all matched)"
+        type: string
+        required: false
+        default: ""
+  repository_dispatch:
+    types:
+      - goldbach-proof-proved
+      - goldbach-proof-refuted
 
 permissions:
   contents: write
@@ -32,3 +41,4 @@ jobs:
       config_path: harvest.toml
       dry_run: ${{ inputs.dry_run || false }}
       adopt_existing: ${{ inputs.adopt_existing || false }}
+      focus_task_ids: ${{ github.event.client_payload.task_id || inputs.focus_task_ids || '' }}

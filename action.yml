@@ -21,6 +21,10 @@ inputs:
     description: Override for verified-imports.json URL/path, or "none" (empty uses harvest.toml)
     required: false
     default: ""
+  focus-task-ids:
+    description: Comma-separated task IDs to focus on (empty = all matched tasks)
+    required: false
+    default: ""
 outputs:
   summary:
     description: One-line harvest counts
@@ -45,6 +49,7 @@ runs:
         HARVEST_DRY_RUN: ${{ inputs.dry-run }}
         HARVEST_ADOPT: ${{ inputs.adopt-existing }}
         HARVEST_VERIFIED_INDEX: ${{ inputs.verified-index }}
+        HARVEST_FOCUS_IDS: ${{ inputs.focus-task-ids }}
       run: |
         set -euo pipefail
         args=(run --config "$HARVEST_CONFIG" --upstream "$HARVEST_UPSTREAM")
@@ -57,4 +62,13 @@ runs:
         case "${HARVEST_ADOPT,,}" in
           true|1|yes) args+=(--adopt-existing) ;;
         esac
+        if [ -n "$HARVEST_FOCUS_IDS" ]; then
+          IFS=',' read -ra focus_ids <<< "$HARVEST_FOCUS_IDS"
+          for focus_id in "${focus_ids[@]}"; do
+            focus_id="${focus_id//[[:space:]]/}"
+            if [ -n "$focus_id" ]; then
+              args+=(--focus-task-id "$focus_id")
+            fi
+          done
+        fi
         python3 "$GITHUB_ACTION_PATH/src/run_harvest.py" "${args[@]}"

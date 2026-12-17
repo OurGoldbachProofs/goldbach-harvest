@@ -33,6 +33,11 @@ on:
         type: boolean
         required: false
         default: false
+      focus_task_ids:
+        description: Comma-separated task IDs to focus on (empty = all matched tasks)
+        type: string
+        required: false
+        default: ""
     secrets:
       token:
         description: Optional token used for pushes, pull requests and issues (defaults to github.token)
@@ -76,13 +81,14 @@ jobs:
 
       - name: Harvest verified modules
         id: harvest
-        uses: OurGoldbachProofs/goldbach-harvest@v0.2.1
+        uses: OurGoldbachProofs/goldbach-harvest@v0.2.2
         with:
           config: ${{ inputs.config_path }}
           upstream: .goldbach-upstream
           dry-run: ${{ inputs.dry_run }}
           adopt-existing: ${{ inputs.adopt_existing }}
           verified-index: ${{ inputs.verified_index }}
+          focus-task-ids: ${{ inputs.focus_task_ids }}
         env:
           GH_TOKEN: ${{ secrets.token || github.token }}
           GITHUB_TOKEN: ${{ secrets.token || github.token }}

@@ -77,7 +77,7 @@ def request_with_retries(
     retries: int = 3,
 ) -> tuple[int, dict[str, str], bytes]:
     """Perform an HTTP request with exponential backoff and Retry-After support."""
-    request_headers = {"User-Agent": "goldbach-harvest/0.2.1"}
+    request_headers = {"User-Agent": "goldbach-harvest/0.2.2"}
     if headers:
         request_headers.update(headers)
     last_error: HTTPRequestError | None = None
@@ -1072,6 +1072,7 @@ def build_plan(
     index: VerifiedIndex,
     *,
     adopt_existing: bool = False,
+    focus_task_ids: tuple[str, ...] = (),
 ) -> Plan:
     view = UpstreamView(upstream)
     records = load_records(upstream)
@@ -1125,8 +1126,18 @@ def build_plan(
     candidates = 0
     open_count = 0
     existing_target_cases = _existing_target_case_map(repo_root, config.target_dir)
+    focus = tuple(dict.fromkeys(focus_task_ids))
+    for focus_id in focus:
+        if not TASK_ID_RE.fullmatch(focus_id):
+            raise HarvestError(f"invalid focus task id: {focus_id!r}")
+    if focus:
+        missing_focus = [focus_id for focus_id in focus if focus_id not in records]
+        if missing_focus:
+            warnings.append(f"focus task id(s) not found in task records: {', '.join(missing_focus)}")
 
     for task_id, record in sorted(records.items()):
+        if focus and task_id not in focus:
+            continue
         if not record_matches(record, config):
             continue
         source = record.get("source")
