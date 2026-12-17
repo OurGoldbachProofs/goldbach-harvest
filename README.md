@@ -54,7 +54,7 @@ open duplicate PRs.
 
 Copy [`templates/harvest.toml`](templates/harvest.toml) and
 [`templates/harvest.yml`](templates/harvest.yml) into the target repository, replacing
-`{{PREFIXES}}`, `{{TARGET_DIR}}`, `{{CRON}}` and `{{REF}}` (`v0.2.1`).
+`{{PREFIXES}}`, `{{TARGET_DIR}}`, `{{CRON}}` and `{{REF}}` (`v0.2.2`).
 
 Required caller permissions (already in the template):
 
@@ -74,7 +74,7 @@ permissions:
 > ```yaml
 > jobs:
 >   harvest:
->     uses: OurGoldbachProofs/goldbach-harvest/.github/workflows/harvest-reusable.yml@v0.2.1
+>     uses: OurGoldbachProofs/goldbach-harvest/.github/workflows/harvest-reusable.yml@v0.2.2
 >     with:
 >       config_path: harvest.toml
 >     secrets:
@@ -230,6 +230,29 @@ Useful flags: `--adopt-existing`, `--no-pr` (push branches only), `--run-id`, `-
 `--fail-on-blocked`. The script also writes `GITHUB_OUTPUT` (`summary`, `pr_ready`,
 `pr_needs_shim`, `blocked`) and `GITHUB_STEP_SUMMARY` when those variables are set.
 
+### Event-triggered harvest (`repository_dispatch`)
+
+The generated caller workflow also listens for platform proof events:
+
+```yaml
+on:
+  repository_dispatch:
+    types: [goldbach-proof-proved, goldbach-proof-refuted]
+```
+
+When the platform sends a `repository_dispatch` whose `client_payload.task_id` is set,
+the workflow passes that single ID as `focus_task_ids` to the reusable workflow and runs
+only that task (still subject to normal `source_prefixes` / `task_ids` / `route_ids` matching).
+`workflow_dispatch` also accepts an optional comma-separated `focus_task_ids` input for
+manual focused runs. Events are treated as thin pings: the consumer still verifies the
+upstream `goldbach-proofs` main file/digest; if the proof has not landed yet the task is
+deferred and the next scheduled run retries it. The schedule trigger remains as a reliable
+fallback for missed events.
+
+Expected platform event fields (minimal): `event_id`, `task_id`, `event_type`
+(`task.proved` / `task.refuted`), `module`, `entry_file`, `entry_sha256`, `commit_sha`.
+See `--focus-task-id` in the CLI help for local focused runs.
+
 ### Materialize locally (`--local-only`)
 
 When you want the verified files in a plain directory without Git commits, branches or
@@ -274,7 +297,7 @@ authors fall back to the GitHub commits API when the upstream clone is shallow.
 The action [`action.yml`](action.yml) wraps the CLI and can also be used as a step:
 
 ```yaml
-- uses: OurGoldbachProofs/goldbach-harvest@v0.2.1
+- uses: OurGoldbachProofs/goldbach-harvest@v0.2.2
   with:
     config: harvest.toml
     upstream: .goldbach-upstream
@@ -338,4 +361,4 @@ onboarding templates. Run `python3 -m unittest discover -s tests -v` (20 tests).
 
 ## Version
 
-`v0.2.1` — MIT License.
+`v0.2.2` — MIT License.

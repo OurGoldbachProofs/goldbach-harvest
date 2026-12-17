@@ -199,6 +199,7 @@ def command_run(args: argparse.Namespace) -> int:
         lock,
         index,
         adopt_existing=args.adopt_existing,
+        focus_task_ids=tuple(args.focus_task_id or ()),
     )
     publish_result: dict[str, Any] | None = None
     if not args.dry_run:
@@ -316,6 +317,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument("--no-pr", action="store_true", help="commit and push branches but do not call the GitHub API")
     run.add_argument(
+        "--focus-task-id",
+        action="append",
+        default=[],
+        metavar="TASK_ID",
+        help="restrict candidates to this task ID (repeatable; used for event-triggered runs)",
+    )
+    run.add_argument(
         "--local-only",
         action="store_true",
         help="materialize verified files, per-task locks, and aggregate imports locally without git commits/push/PRs",
@@ -339,7 +347,7 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--source-prefix", action="append", required=True, help="source URL or owner/repo (repeatable)")
     gen.add_argument("--target-dir", default="Harvested")
     gen.add_argument("--cron", default="", help="cron schedule (default: staggered from repository path)")
-    gen.add_argument("--ref", default="v0.2.1", help="goldbach-harvest reusable workflow ref")
+    gen.add_argument("--ref", default="v0.2.2", help="goldbach-harvest reusable workflow ref")
     gen.add_argument("--force", action="store_true")
     gen.set_defaults(func=command_onboard)
 
@@ -348,7 +356,7 @@ def build_parser() -> argparse.ArgumentParser:
     app.add_argument("--source-prefix", action="append", required=True)
     app.add_argument("--target-dir", default="Harvested")
     app.add_argument("--cron", default="")
-    app.add_argument("--ref", default="v0.2.1")
+    app.add_argument("--ref", default="v0.2.2")
     app.add_argument("--branch", default="harvest/onboard")
     app.add_argument("--token", default="")
     app.add_argument("--title", default="Add goldbach-harvest workflow")
