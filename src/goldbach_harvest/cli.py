@@ -20,7 +20,7 @@ from .core import (
     load_lock_store,
     load_verified_index,
 )
-from .publish import publish_plan
+from .publish import materialize_plan, publish_plan
 
 
 def _run_id() -> str:
@@ -183,16 +183,25 @@ def command_run(args: argparse.Namespace) -> int:
     )
     publish_result: dict[str, Any] | None = None
     if not args.dry_run:
-        publish_result = publish_plan(
-            config,
-            repo_root,
-            lock_path,
-            lock,
-            plan,
-            dry_run=False,
-            no_pr=bool(args.no_pr),
-            run_id=args.run_id or _run_id(),
-        )
+        if args.local_only:
+            publish_result = materialize_plan(
+                config,
+                repo_root,
+                lock_path,
+                lock,
+                plan,
+            )
+        else:
+            publish_result = publish_plan(
+                config,
+                repo_root,
+                lock_path,
+                lock,
+                plan,
+                dry_run=False,
+                no_pr=bool(args.no_pr),
+                run_id=args.run_id or _run_id(),
+            )
     plan_report = plan.to_report()
     plan_warnings = plan_report.pop("warnings", [])
     report: dict[str, Any] = {
@@ -287,6 +296,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="record tasks whose files already exist with matching content in the lock file",
     )
     run.add_argument("--no-pr", action="store_true", help="commit and push branches but do not call the GitHub API")
+    run.add_argument(
+        "--local-only",
+        action="store_true",
+        help="materialize verified files, per-task locks, and aggregate imports locally without git commits/push/PRs",
+    )
     run.add_argument("--run-id", default="", help="suffix for harvest branch names (default: UTC timestamp)")
     run.add_argument("--json", action="store_true", help="emit a single-line JSON report")
     run.add_argument("--fail-on-blocked", action="store_true", help="exit with status 2 when any task is blocked")
