@@ -77,7 +77,7 @@ def request_with_retries(
     retries: int = 3,
 ) -> tuple[int, dict[str, str], bytes]:
     """Perform an HTTP request with exponential backoff and Retry-After support."""
-    request_headers = {"User-Agent": "goldbach-harvest/0.2.1", "Accept-Encoding": "gzip"}
+    request_headers = {"User-Agent": "goldbach-harvest/0.2.2", "Accept-Encoding": "gzip"}
     if headers:
         request_headers.update(headers)
     last_error: HTTPRequestError | None = None
