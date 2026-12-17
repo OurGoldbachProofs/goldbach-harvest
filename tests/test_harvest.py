@@ -591,6 +591,39 @@ class NewFeatureTests(unittest.TestCase):
         single_requests = [r for r in self.state["requests"] if r[1].startswith("/api/v1/tasks/")]
         self.assertEqual(len(single_requests), 2)
 
+    def test_request_with_retries_sends_gzip_and_decompresses(self) -> None:
+        from goldbach_harvest.core import request_with_retries
+
+        seen_headers: list[str] = []
+
+        class GzipHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                seen_headers.append(self.headers.get("Accept-Encoding", ""))
+                body = gzip.compress(json.dumps({"tasks": [{"id": "L-gz-1"}]}).encode("utf-8"))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), GzipHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/api/v1/tasks"
+            status, headers, raw = request_with_retries(url, timeout=10)
+            self.assertEqual(status, 200)
+            self.assertIn("gzip", seen_headers[0].lower())
+            self.assertNotIn("content-encoding", {k.lower() for k in headers})
+            self.assertEqual(json.loads(raw.decode("utf-8"))["tasks"][0]["id"], "L-gz-1")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
     def test_require_verified_index(self) -> None:
         strict = dataclasses.replace(self.config, require_verified_index=True)
         plan = build_plan(strict, self.target, self.upstream, load_lock(self.lock_path), VerifiedIndex.disabled())

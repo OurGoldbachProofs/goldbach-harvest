@@ -77,7 +77,7 @@ def request_with_retries(
     retries: int = 3,
 ) -> tuple[int, dict[str, str], bytes]:
     """Perform an HTTP request with exponential backoff and Retry-After support."""
-    request_headers = {"User-Agent": "goldbach-harvest/0.2.1"}
+    request_headers = {"User-Agent": "goldbach-harvest/0.2.1", "Accept-Encoding": "gzip"}
     if headers:
         request_headers.update(headers)
     last_error: HTTPRequestError | None = None
@@ -85,9 +85,25 @@ def request_with_retries(
         request = urllib.request.Request(url, data=data, headers=request_headers, method=method)
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
-                return response.status, dict(response.headers.items()), response.read()
+                resp_headers = dict(response.headers.items())
+                raw = response.read()
+                encoding = next(
+                    (v.lower() for k, v in resp_headers.items() if k.lower() == "content-encoding"),
+                    "",
+                )
+                if "gzip" in encoding:
+                    raw = gzip.decompress(raw)
+                    resp_headers = {k: v for k, v in resp_headers.items() if k.lower() != "content-encoding"}
+                return response.status, resp_headers, raw
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", "replace")
+            raw_err = exc.read()
+            err_enc = (exc.headers.get("Content-Encoding") or "").lower()
+            if "gzip" in err_enc:
+                try:
+                    raw_err = gzip.decompress(raw_err)
+                except OSError:
+                    pass
+            body = raw_err.decode("utf-8", "replace")
             retry_after = exc.headers.get("Retry-After")
             status_code = exc.code
             exc.close()
@@ -774,16 +790,7 @@ def load_verified_index(spec: str, *, timeout: int = 60) -> VerifiedIndex:
         return VerifiedIndex.disabled()
     if value.startswith(("http://", "https://")):
         try:
-            _, headers, raw = request_with_retries(
-                value, headers={"Accept-Encoding": "gzip"}, timeout=timeout
-            )
-            encoding = ""
-            for key, header_value in headers.items():
-                if key.lower() == "content-encoding":
-                    encoding = header_value.lower()
-                    break
-            if encoding == "gzip":
-                raw = gzip.decompress(raw)
+            _, _, raw = request_with_retries(value, timeout=timeout)
             return VerifiedIndex.from_json(raw.decode("utf-8"), value)
         except (HarvestError, UnicodeDecodeError, ValueError, OSError) as exc:
             return VerifiedIndex(entries=None, source=value, error=str(exc))
