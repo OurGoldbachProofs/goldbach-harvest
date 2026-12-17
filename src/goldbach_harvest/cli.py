@@ -20,7 +20,7 @@ from .core import (
     load_lock_store,
     load_verified_index,
 )
-from .publish import publish_plan
+from .publish import materialize_plan, publish_plan
 
 
 def _run_id() -> str:
@@ -56,6 +56,15 @@ def _print_human(report: dict[str, Any]) -> None:
     for warning in warnings:
         print(f"  [warn] {warning}", file=sys.stderr)
     publish = report.get("publish") or {}
+    if publish.get("mode") == "local_only":
+        print(
+            f"  local-only: {len(publish.get('tasks', []))} task(s), "
+            f"{len(publish.get('written_files', []))} file(s) written"
+        )
+        for lock_file in publish.get("lock_files", []):
+            print(f"  lock: {lock_file}")
+        if publish.get("aggregate_file"):
+            print(f"  aggregate: {publish['aggregate_file']}")
     for key in ("ready", "needs_shim"):
         urls = (publish.get("pr_urls") or {}).get(key) or []
         if urls:
@@ -112,6 +121,16 @@ def _step_summary(report: dict[str, Any]) -> str:
             lines.append(f"- {warning}")
         lines.append("")
     publish = report.get("publish") or {}
+    if publish.get("mode") == "local_only":
+        lines += [
+            f"- local-only: {len(publish.get('tasks', []))} task(s), "
+            f"{len(publish.get('written_files', []))} file(s) written",
+        ]
+        for lock_file in publish.get("lock_files", []):
+            lines.append(f"- lock: `{lock_file}`")
+        if publish.get("aggregate_file"):
+            lines.append(f"- aggregate: `{publish['aggregate_file']}`")
+        lines.append("")
     for key in ("ready", "needs_shim"):
         urls = (publish.get("pr_urls") or {}).get(key) or []
         if urls:
@@ -183,16 +202,25 @@ def command_run(args: argparse.Namespace) -> int:
     )
     publish_result: dict[str, Any] | None = None
     if not args.dry_run:
-        publish_result = publish_plan(
-            config,
-            repo_root,
-            lock_path,
-            lock,
-            plan,
-            dry_run=False,
-            no_pr=bool(args.no_pr),
-            run_id=args.run_id or _run_id(),
-        )
+        if args.local_only:
+            publish_result = materialize_plan(
+                config,
+                repo_root,
+                lock_path,
+                lock,
+                plan,
+            )
+        else:
+            publish_result = publish_plan(
+                config,
+                repo_root,
+                lock_path,
+                lock,
+                plan,
+                dry_run=False,
+                no_pr=bool(args.no_pr),
+                run_id=args.run_id or _run_id(),
+            )
     plan_report = plan.to_report()
     plan_warnings = plan_report.pop("warnings", [])
     report: dict[str, Any] = {
@@ -287,6 +315,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="record tasks whose files already exist with matching content in the lock file",
     )
     run.add_argument("--no-pr", action="store_true", help="commit and push branches but do not call the GitHub API")
+    run.add_argument(
+        "--local-only",
+        action="store_true",
+        help="materialize verified files, per-task locks, and aggregate imports locally without git commits/push/PRs",
+    )
     run.add_argument("--run-id", default="", help="suffix for harvest branch names (default: UTC timestamp)")
     run.add_argument("--json", action="store_true", help="emit a single-line JSON report")
     run.add_argument("--fail-on-blocked", action="store_true", help="exit with status 2 when any task is blocked")
@@ -306,7 +339,7 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--source-prefix", action="append", required=True, help="source URL or owner/repo (repeatable)")
     gen.add_argument("--target-dir", default="Harvested")
     gen.add_argument("--cron", default="", help="cron schedule (default: staggered from repository path)")
-    gen.add_argument("--ref", default="v0.2.0", help="goldbach-harvest reusable workflow ref")
+    gen.add_argument("--ref", default="v0.2.1", help="goldbach-harvest reusable workflow ref")
     gen.add_argument("--force", action="store_true")
     gen.set_defaults(func=command_onboard)
 
@@ -315,7 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
     app.add_argument("--source-prefix", action="append", required=True)
     app.add_argument("--target-dir", default="Harvested")
     app.add_argument("--cron", default="")
-    app.add_argument("--ref", default="v0.2.0")
+    app.add_argument("--ref", default="v0.2.1")
     app.add_argument("--branch", default="harvest/onboard")
     app.add_argument("--token", default="")
     app.add_argument("--title", default="Add goldbach-harvest workflow")

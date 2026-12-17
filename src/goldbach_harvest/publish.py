@@ -401,6 +401,52 @@ def _chunks(tasks: list[TaskPlan], size: int) -> list[list[TaskPlan]]:
     return [tasks[i : i + size] for i in range(0, len(tasks), size)]
 
 
+def materialize_plan(
+    config: Config,
+    repo_root: Path,
+    lock_path: Path,
+    lock: LockStore | dict[str, Any],
+    plan: Plan,
+) -> dict[str, Any]:
+    """Materialize ready and needs-shim tasks into repo_root without git/remote calls."""
+    repo_root = repo_root.resolve()
+    lock_path = lock_path.resolve()
+    locks_dir = lock.locks_dir if isinstance(lock, LockStore) else locks_dir_for(lock_path)
+    base_lock_tasks = copy.deepcopy(lock.tasks if isinstance(lock, LockStore) else lock.get("tasks", {}))
+    written_files: list[str] = []
+    lock_files: list[str] = []
+    tasks_written: list[str] = []
+    aggregate_rel: str | None = None
+
+    for task in list(plan.ready) + list(plan.needs_shim):
+        written_files.extend(write_task_files(repo_root, task))
+        entry = lock_entry(task, plan.upstream_commit, config.target_dir)
+        base_lock_tasks[task.task_id] = entry
+        lf = write_task_lock(locks_dir, task.task_id, entry)
+        try:
+            lock_rel = str(lf.resolve().relative_to(repo_root))
+        except ValueError as exc:
+            raise PublishError(f"lock file must live inside the repository: {lf}") from exc
+        lock_files.append(lock_rel)
+        tasks_written.append(task.task_id)
+        if not task.needs_shim:
+            agg = _update_aggregate(repo_root, config, base_lock_tasks)
+            if agg:
+                aggregate_rel = agg
+
+    return {
+        "mode": "local_only",
+        "tasks": tasks_written,
+        "written_files": written_files,
+        "lock_files": lock_files,
+        "aggregate_file": aggregate_rel,
+        "branches": {},
+        "prs": {},
+        "issues": [],
+        "skipped_existing_pr": [],
+    }
+
+
 def publish_plan(
     config: Config,
     repo_root: Path,

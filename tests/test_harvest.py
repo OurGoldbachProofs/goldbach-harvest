@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import gzip
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -765,6 +767,67 @@ class NewFeatureTests(unittest.TestCase):
             plan = build_plan(cfg, self.target, shallow, {"schema_version": 1, "tasks": {}}, VerifiedIndex.disabled())
         self.assertEqual([t.task_id for t in plan.ready], ["task-shallow"])
         self.assertEqual(plan.ready[0].upstream_author["name"], "API Author")
+
+    def test_local_only_materialize_without_git(self) -> None:
+        from goldbach_harvest.cli import main as cli_main
+
+        plain_dir = self.root / "plain_outbox"
+        plain_dir.mkdir()
+        cfg = plain_dir / "harvest.toml"
+        cfg.write_text(
+            '[harvest]\n'
+            'source_prefixes = ["https://github.com/acme/demo"]\n'
+            'target_dir = "Harvested"\n'
+            'aggregate_imports = true\n',
+            encoding="utf-8",
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli_main([
+                "run",
+                "--config", str(cfg),
+                "--repo-root", str(plain_dir),
+                "--upstream", str(self.upstream),
+                "--verified-index", "none",
+                "--local-only",
+                "--json",
+            ])
+        self.assertEqual(rc, 0)
+        report = json.loads(buf.getvalue())
+        self.assertEqual(report["publish"]["mode"], "local_only")
+        self.assertEqual(report["publish"]["aggregate_file"], "Harvested.lean")
+        self.assertIn("Harvested/.locks/task-shim.json", report["publish"]["lock_files"])
+        self.assertTrue((plain_dir / "Harvested/Conjectures/Demo/MainThm.lean").is_file())
+        self.assertTrue((plain_dir / "Harvested/Conjectures/Demo/Helper.lean").is_file())
+        self.assertTrue((plain_dir / "Harvested/Conjectures/Demo/ShimThm.lean").is_file())
+        self.assertTrue((plain_dir / "Harvested/.locks/task-proof.json").is_file())
+        self.assertTrue((plain_dir / "Harvested/.locks/task-shim.json").is_file())
+        lock_doc = json.loads((plain_dir / "Harvested/.locks/task-proof.json").read_text(encoding="utf-8"))
+        self.assertEqual(lock_doc["schema_version"], 2)
+        self.assertEqual(lock_doc["task_id"], "task-proof")
+        agg = (plain_dir / "Harvested.lean").read_text(encoding="utf-8")
+        self.assertIn("import Conjectures.Demo.MainThm", agg)
+        self.assertNotIn("Conjectures.Demo.ShimThm", agg)
+        # Human output mentions local-only materialization details.
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rc2 = cli_main([
+                "run",
+                "--config", str(cfg),
+                "--repo-root", str(plain_dir),
+                "--upstream", str(self.upstream),
+                "--verified-index", "none",
+                "--local-only",
+            ])
+        self.assertEqual(rc2, 0)
+        self.assertIn("local-only: 0 task(s), 0 file(s) written", buf2.getvalue())
+        self.assertIn("locked=5", buf2.getvalue())
+        # Second run should see everything locked and write nothing new.
+        lock2 = load_lock_store(plain_dir / "Harvested/harvest-lock.json")
+        plan2 = build_plan(load_config(cfg), plain_dir, self.upstream, lock2, VerifiedIndex.disabled())
+        self.assertEqual(plan2.ready, [])
+        self.assertEqual(plan2.needs_shim, [])
+        self.assertIn("task-proof", plan2.locked)
 
 
 class PublishAPITests(unittest.TestCase):
