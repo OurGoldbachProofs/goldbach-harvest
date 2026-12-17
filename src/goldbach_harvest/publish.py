@@ -29,21 +29,45 @@ from .core import (
 TASK_MARKER = "<!-- goldbach-harvest:task:{} -->"
 
 
+DEFAULT_GIT_TIMEOUT = 120
+DEFAULT_GIT_PUSH_TIMEOUT = 180
+
+
 class PublishError(HarvestError):
     pass
 
 
-def _run_git(repo_root: Path, args: list[str], *, env: dict[str, str] | None = None) -> str:
+def _decode_stream(data: str | bytes | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", "replace").strip()
+    return data.strip()
+
+
+def _run_git(
+    repo_root: Path,
+    args: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    timeout: int = DEFAULT_GIT_TIMEOUT,
+) -> str:
     full_env = os.environ.copy()
     full_env.setdefault("GIT_TERMINAL_PROMPT", "0")
     if env:
         full_env.update(env)
-    proc = subprocess.run(
-        ["git", "-C", str(repo_root), *args],
-        text=True,
-        capture_output=True,
-        env=full_env,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), *args],
+            text=True,
+            capture_output=True,
+            env=full_env,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        detail = _decode_stream(exc.stderr) or _decode_stream(exc.stdout)
+        suffix = f": {detail}" if detail else ""
+        raise PublishError(f"git {' '.join(args)} timed out after {timeout}s{suffix}") from exc
     if proc.returncode != 0:
         raise PublishError(f"git {' '.join(args)} failed: {proc.stderr.strip() or proc.stdout.strip()}")
     return proc.stdout.strip()
@@ -174,7 +198,15 @@ def _author_env(task: TaskPlan) -> dict[str, str]:
 
 
 def _git_config(key: str) -> str:
-    proc = subprocess.run(["git", "config", "--get", key], text=True, capture_output=True)
+    try:
+        proc = subprocess.run(
+            ["git", "config", "--get", key],
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
@@ -333,15 +365,12 @@ def _unique_branch(repo_root: Path, branch: str) -> str:
     candidate = branch
     suffix = 1
     while True:
-        out = subprocess.run(
-            ["git", "-C", str(repo_root), "ls-remote", "--heads", "origin", f"refs/heads/{candidate}"],
-            text=True,
-            capture_output=True,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        out = _run_git(
+            repo_root,
+            ["-c", "http.version=HTTP/1.1", "ls-remote", "--heads", "origin", f"refs/heads/{candidate}"],
+            timeout=60,
         )
-        if out.returncode != 0:
-            raise PublishError(f"git ls-remote failed: {out.stderr.strip()}")
-        if not out.stdout.strip():
+        if not out:
             return candidate
         suffix += 1
         candidate = f"{branch}-{suffix}"
@@ -377,7 +406,11 @@ def _publish_group(
             lock_state = {"schema_version": 1, "tasks": copy.deepcopy(base_lock_tasks)}
             for task in tasks:
                 _commit_task(worktree, task, lock_state, wt_locks_dir, config, upstream_commit)
-            _run_git(worktree, ["push", "origin", f"HEAD:refs/heads/{branch}"])
+            _run_git(
+                worktree,
+                ["-c", "http.version=HTTP/1.1", "push", "origin", f"HEAD:refs/heads/{branch}"],
+                timeout=DEFAULT_GIT_PUSH_TIMEOUT,
+            )
             pr_url = None
             if not no_pr:
                 assert api is not None
@@ -390,11 +423,16 @@ def _publish_group(
                 pr_url = (pr or {}).get("html_url")
             return {"branch": branch, "pr_url": pr_url, "tasks": [t.task_id for t in tasks]}
         finally:
-            subprocess.run(
-                ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(worktree)],
-                text=True,
-                capture_output=True,
-            )
+            try:
+                subprocess.run(
+                    ["git", "-C", str(repo_root), "worktree", "remove", "--force", str(worktree)],
+                    text=True,
+                    capture_output=True,
+                    env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                    timeout=60,
+                )
+            except subprocess.TimeoutExpired:
+                pass
 
 
 def _chunks(tasks: list[TaskPlan], size: int) -> list[list[TaskPlan]]:

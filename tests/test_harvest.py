@@ -1002,5 +1002,106 @@ class OnboardAPITests(unittest.TestCase):
         self.assertEqual(pr["base"], "main")
 
 
+class GitHardeningTests(unittest.TestCase):
+    def test_run_git_timeout_includes_stderr_diagnostics(self) -> None:
+        from goldbach_harvest.publish import _run_git
+
+        exc = subprocess.TimeoutExpired(
+            cmd=["git", "push"],
+            timeout=15,
+            stderr=b"remote: stalled on HTTP/2 stream\n",
+        )
+        with mock.patch("goldbach_harvest.publish.subprocess.run", side_effect=exc):
+            with self.assertRaises(PublishError) as ctx:
+                _run_git(Path("."), ["push", "origin", "HEAD"], timeout=15)
+        self.assertIn("timed out after 15s", str(ctx.exception))
+        self.assertIn("stalled on HTTP/2 stream", str(ctx.exception))
+
+    def test_unique_branch_and_push_use_http11(self) -> None:
+        from goldbach_harvest.publish import _publish_group
+
+        recorded_cmds: list[list[str]] = []
+
+        def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            recorded_cmds.append(cmd)
+            if "ls-remote" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if "worktree" in cmd and "add" in cmd:
+                Path(cmd[cmd.index("--detach") + 1]).mkdir(parents=True, exist_ok=True)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            locks_dir = root / "Harvested" / ".locks"
+            task = mock.Mock(task_id="L-demo-1")
+            cfg = mock.Mock()
+            with (
+                mock.patch("goldbach_harvest.publish.subprocess.run", side_effect=fake_run),
+                mock.patch("goldbach_harvest.publish._commit_task"),
+            ):
+                res = _publish_group(
+                    root,
+                    "deadbeef",
+                    "main",
+                    "acme/demo",
+                    None,
+                    cfg,
+                    {},
+                    locks_dir,
+                    "cafebabe",
+                    [task],
+                    branch_prefix="harvest/ready",
+                    run_id="test1",
+                    title="t",
+                    draft=False,
+                    no_pr=True,
+                )
+        self.assertEqual(res["branch"], "harvest/ready/test1")
+        ls_cmds = [c for c in recorded_cmds if "ls-remote" in c]
+        push_cmds = [c for c in recorded_cmds if "push" in c]
+        self.assertEqual(len(ls_cmds), 1)
+        self.assertIn("http.version=HTTP/1.1", ls_cmds[0])
+        self.assertEqual(len(push_cmds), 1)
+        self.assertIn("http.version=HTTP/1.1", push_cmds[0])
+
+    def test_upstream_view_caches_blobs_and_reports_timeout(self) -> None:
+        from goldbach_harvest.core import UpstreamView
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            init_repo(repo)
+            write(repo / "lean/Conjectures/Demo/A.lean", "theorem a : True := trivial\n")
+            git(repo, "add", "-A")
+            git(repo, "commit", "-q", "-m", "init")
+            (repo / "lean/Conjectures/Demo/A.lean").unlink()
+
+            view = UpstreamView(repo)
+            view.tree()
+            real_run = subprocess.run
+            calls = 0
+
+            def counting_run(*args: Any, **kwargs: Any) -> Any:
+                nonlocal calls
+                calls += 1
+                return real_run(*args, **kwargs)
+
+            with mock.patch("goldbach_harvest.core.subprocess.run", side_effect=counting_run):
+                first = view.read("lean/Conjectures/Demo/A.lean")
+                second = view.read("lean/Conjectures/Demo/A.lean")
+            self.assertEqual(first, second)
+            self.assertEqual(calls, 1)
+
+            view2 = UpstreamView(repo)
+            view2.tree()
+            timeout_exc = subprocess.TimeoutExpired(
+                cmd=["git", "show"], timeout=120, stderr=b"promisor fetch hung\n"
+            )
+            with mock.patch("goldbach_harvest.core.subprocess.run", side_effect=timeout_exc):
+                with self.assertRaises(HarvestError) as ctx:
+                    view2.read("lean/Conjectures/Demo/A.lean")
+            self.assertIn("timed out after 120s", str(ctx.exception))
+            self.assertIn("promisor fetch hung", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

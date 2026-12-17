@@ -339,7 +339,7 @@ def build_parser() -> argparse.ArgumentParser:
     gen.add_argument("--source-prefix", action="append", required=True, help="source URL or owner/repo (repeatable)")
     gen.add_argument("--target-dir", default="Harvested")
     gen.add_argument("--cron", default="", help="cron schedule (default: staggered from repository path)")
-    gen.add_argument("--ref", default="v0.2.2", help="goldbach-harvest reusable workflow ref")
+    gen.add_argument("--ref", default="v0.2.3", help="goldbach-harvest reusable workflow ref")
     gen.add_argument("--force", action="store_true")
     gen.set_defaults(func=command_onboard)
 
@@ -348,7 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
     app.add_argument("--source-prefix", action="append", required=True)
     app.add_argument("--target-dir", default="Harvested")
     app.add_argument("--cron", default="")
-    app.add_argument("--ref", default="v0.2.2")
+    app.add_argument("--ref", default="v0.2.3")
     app.add_argument("--branch", default="harvest/onboard")
     app.add_argument("--token", default="")
     app.add_argument("--title", default="Add goldbach-harvest workflow")

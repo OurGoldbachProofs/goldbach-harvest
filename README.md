@@ -54,7 +54,7 @@ open duplicate PRs.
 
 Copy [`templates/harvest.toml`](templates/harvest.toml) and
 [`templates/harvest.yml`](templates/harvest.yml) into the target repository, replacing
-`{{PREFIXES}}`, `{{TARGET_DIR}}`, `{{CRON}}` and `{{REF}}` (`v0.2.2`).
+`{{PREFIXES}}`, `{{TARGET_DIR}}`, `{{CRON}}` and `{{REF}}` (`v0.2.3`).
 
 Required caller permissions (already in the template):
 
@@ -74,7 +74,7 @@ permissions:
 > ```yaml
 > jobs:
 >   harvest:
->     uses: OurGoldbachProofs/goldbach-harvest/.github/workflows/harvest-reusable.yml@v0.2.2
+>     uses: OurGoldbachProofs/goldbach-harvest/.github/workflows/harvest-reusable.yml@v0.2.3
 >     with:
 >       config_path: harvest.toml
 >     secrets:
@@ -274,7 +274,7 @@ authors fall back to the GitHub commits API when the upstream clone is shallow.
 The action [`action.yml`](action.yml) wraps the CLI and can also be used as a step:
 
 ```yaml
-- uses: OurGoldbachProofs/goldbach-harvest@v0.2.2
+- uses: OurGoldbachProofs/goldbach-harvest@v0.2.3
   with:
     config: harvest.toml
     upstream: .goldbach-upstream
@@ -338,4 +338,4 @@ onboarding templates. Run `python3 -m unittest discover -s tests -v` (20 tests).
 
 ## Version
 
-`v0.2.2` — MIT License.
+`v0.2.3` — MIT License.

@@ -77,7 +77,7 @@ def request_with_retries(
     retries: int = 3,
 ) -> tuple[int, dict[str, str], bytes]:
     """Perform an HTTP request with exponential backoff and Retry-After support."""
-    request_headers = {"User-Agent": "goldbach-harvest/0.2.2", "Accept-Encoding": "gzip"}
+    request_headers = {"User-Agent": "goldbach-harvest/0.2.3", "Accept-Encoding": "gzip"}
     if headers:
         request_headers.update(headers)
     last_error: HTTPRequestError | None = None
@@ -582,7 +582,8 @@ class UpstreamView:
             raise HarvestError(f"upstream checkout not found: {root}")
         self.root = root
         self.is_git = (root / ".git").exists()
-        self._tree: set[str] | None = None
+        self._tree: dict[str, str] | None = None
+        self._blobs: dict[str, bytes] = {}
 
     def head(self) -> str:
         return git_head(self.root)
@@ -597,9 +598,11 @@ class UpstreamView:
                 ["git", "-C", str(self.root), "rev-parse", "--is-shallow-repository"],
                 text=True,
                 stderr=subprocess.DEVNULL,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                timeout=60,
             )
             return out.strip() == "true"
-        except (OSError, subprocess.CalledProcessError):
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
             return False
 
     def tree(self) -> dict[str, str]:
@@ -612,6 +615,8 @@ class UpstreamView:
                     raw = subprocess.check_output(
                         ["git", "-C", str(self.root), "ls-tree", "-r", "HEAD"],
                         stderr=subprocess.DEVNULL,
+                        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                        timeout=60,
                     )
                     entries: dict[str, str] = {}
                     for line in raw.decode("utf-8", "surrogateescape").splitlines():
@@ -622,7 +627,7 @@ class UpstreamView:
                         if len(parts) >= 3:
                             entries[path] = parts[0]
                     self._tree = entries
-                except (OSError, subprocess.CalledProcessError) as exc:
+                except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                     raise HarvestError(f"cannot list upstream tree: {exc}") from exc
         return self._tree
 
@@ -635,32 +640,59 @@ class UpstreamView:
         return self.is_git and rel_path in self.tree()
 
     def read(self, rel_path: str) -> bytes:
+        if rel_path in self._blobs:
+            return self._blobs[rel_path]
         local = self.root / rel_path
         if local.is_symlink():
             raise HarvestError(f"{rel_path} is a symlink in the upstream checkout")
         if local.is_file():
-            return local.read_bytes()
+            data = local.read_bytes()
+            self._blobs[rel_path] = data
+            return data
         if self.is_git and rel_path in self.tree():
             mode = self.tree()[rel_path]
             if mode not in ("100644", "100755"):
                 raise HarvestError(f"{rel_path} has unsupported git mode {mode}")
             try:
-                return subprocess.check_output(
-                    ["git", "-C", str(self.root), "show", f"HEAD:{rel_path}"],
-                    stderr=subprocess.DEVNULL,
+                proc = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(self.root),
+                        "-c",
+                        "http.version=HTTP/1.1",
+                        "show",
+                        f"HEAD:{rel_path}",
+                    ],
+                    capture_output=True,
+                    env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                    timeout=120,
                 )
-            except (OSError, subprocess.CalledProcessError) as exc:
+            except subprocess.TimeoutExpired as exc:
+                err = exc.stderr.decode("utf-8", "replace").strip() if isinstance(exc.stderr, bytes) else (exc.stderr or "").strip()
+                suffix = f": {err}" if err else ""
+                raise HarvestError(f"git show HEAD:{rel_path} timed out after 120s{suffix}") from exc
+            except OSError as exc:
                 raise HarvestError(f"cannot read {rel_path} from upstream git: {exc}") from exc
+            if proc.returncode != 0:
+                err = proc.stderr.decode("utf-8", "replace").strip()
+                raise HarvestError(f"cannot read {rel_path} from upstream git: {err or f'exit {proc.returncode}'}")
+            self._blobs[rel_path] = proc.stdout
+            return proc.stdout
         raise HarvestError(f"file not found in upstream: {rel_path}")
 
 
 def git_head(repo: Path) -> str:
     try:
         out = subprocess.check_output(
-            ["git", "-C", str(repo), "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            timeout=60,
         )
         return out.strip()
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return ""
 
 
@@ -887,11 +919,13 @@ def _upstream_author(view: UpstreamView, rel_path: str, upstream_repo: str = "")
             out = subprocess.check_output(
                 ["git", "-C", str(view.root), "log", "-1", "--format=%an%x00%ae%x00%H", "--", rel_path],
                 stderr=subprocess.DEVNULL,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                timeout=60,
             )
             parts = out.decode("utf-8", "replace").strip("\n").split("\x00")
             if len(parts) == 3 and parts[0]:
                 return {"name": parts[0], "email": parts[1], "commit": parts[2]}
-        except (OSError, subprocess.CalledProcessError):
+        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
             pass
     return _api_upstream_author(rel_path, upstream_repo)
 
